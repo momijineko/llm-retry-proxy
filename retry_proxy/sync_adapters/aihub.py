@@ -73,6 +73,27 @@ AUTO_CREATE_RETRY_COOLDOWN = 1800.0
 # 上游对建 Key 的频率限制是按账号计的（错误文本 “too many api keys created
 # recently”），命中后整轮自动补齐暂停这么久，否则每次同步都会白撞一次。
 AUTO_CREATE_RATE_LIMIT_COOLDOWN = 1800.0
+# AIHub 单账号默认最大 Key 上限。
+DEFAULT_MAX_KEYS = 200
+# 单轮同步最多执行改绑分组的 Key 数量，避免打满写接口。
+REBIND_MAX_PER_ROUND = 20
+# 本地运行时连续失败且处于冷却中的 Key 达到该次数后，同步期允许将其改绑到
+# 其他尚未覆盖的检测通过分组。
+REBIND_UNHEALTHY_FAILURES = 3
+# 因运行时连续失败而被换掉的分组在此时长内不再被立即选回，防止乒乓震荡。
+REBIND_UNHEALTHY_COOLDOWN = 1800.0
+# 超过单账号 Key 上限时，每个有通过分组的平台至少保底保留的 Key 数量。
+PLATFORM_QUOTA_FLOOR = 5
+_KEY_LIMIT_ERROR_HINTS = (
+    "limit", "maximum", "exceeded", "max keys", "上限", "最多", "超过",
+)
+
+
+def _is_key_limit_error(exc):
+    text = str(exc or "").lower()
+    if is_rate_limited(exc):
+        return False
+    return any(hint in text for hint in _KEY_LIMIT_ERROR_HINTS)
 
 
 def _bool_value(value):
@@ -411,26 +432,34 @@ class AIHubAdapter(Sub2APIAdapter):
             and (str(item.get("group_id")) not in active_group_ids
                  or str(item.get("group_id")) in confirmed)
         ]
-        session, deleted = await self._delete_keys(client, source, session, stale_keys)
-        if deleted:
-            logger.info(
-                f"AIHub 失效/不可用分组 Key 已自动删除: upstream={source['base_url']} "
-                f"count={deleted}"
-            )
-        stale_ids = {str(item["id"]) for item in stale_keys}
-        keys = [item for item in keys if str(item.get("id")) not in stale_ids]
         if source.get("auto_create_keys"):
-            session, created = await self._auto_create_missing(
-                client, source, session, groups_by_id, active_group_ids, keys, hall,
+            session, keys = await self._reconcile_keys_for_passed_groups(
+                client, source, session, groups_by_id, active_group_ids,
+                keys, stale_keys, hall,
             )
-            if created:
-                # 新建的 Key 只有列表接口会返回完整值，重新拉取一次让它们在
-                # 本轮同步立即进入号池。
-                session, keys = await self._fetch_all_keys(client, source, session)
-        elif source.get("auto_create_pending"):
-            # 关闭自动补齐后不再保留上一轮遗留的待补齐数量。
-            source["auto_create_pending"] = 0
+        else:
+            session, deleted = await self._delete_keys(client, source, session, stale_keys)
+            if deleted:
+                logger.info(
+                    f"AIHub 失效/不可用分组 Key 已自动删除: upstream={source['base_url']} "
+                    f"count={deleted}"
+                )
+            stale_ids = {str(item["id"]) for item in stale_keys}
+            keys = [item for item in keys if str(item.get("id")) not in stale_ids]
+            if source.get("auto_create_pending"):
+                # 关闭自动补齐后不再保留上一轮遗留的待补齐数量。
+                source["auto_create_pending"] = 0
         rates = {str(key): value for key, value in (rates or {}).items()}
+        known_group_names = {
+            str(g.get("name") or "").strip().lower()
+            for g in groups_by_id.values()
+            if str(g.get("name") or "").strip()
+        }
+        known_group_names.update(
+            str(entry.get("code") or "").strip().lower()
+            for entry in hall.values()
+            if str(entry.get("code") or "").strip()
+        )
         entries = []
         for item in keys:
             if not isinstance(item, dict) or item.get("status") != "active" or not item.get("key"):
@@ -446,7 +475,12 @@ class AIHubAdapter(Sub2APIAdapter):
                 continue
             key_name = str(item.get("name") or "").strip()
             group_name = str(group.get("name") or "").strip()
-            if key_name and group_name and group_name.lower() not in key_name.lower():
+            if (key_name and group_name
+                    and key_name.lower() in known_group_names
+                    and key_name.lower() != group_name.lower()):
+                # 自动建的 Key 以原分组名命名；改绑到新分组后不再拼接旧分组前缀。
+                label = group_name
+            elif key_name and group_name and group_name.lower() not in key_name.lower():
                 label = f"{key_name}-{group_name}"
             else:
                 label = key_name or group_name
@@ -565,6 +599,7 @@ class AIHubAdapter(Sub2APIAdapter):
             await progress(0, len(targets), 0, 0)
         created = []
         errors = []
+        limit_reached = False
         for index, group in enumerate(targets):
             await throttle.before()
             name = f"{prefix}-{group['name']}"[:100] if prefix else str(group["name"])[:100]
@@ -596,22 +631,351 @@ class AIHubAdapter(Sub2APIAdapter):
                     if progress:
                         await progress(index + 1, len(targets), len(created), len(errors))
                     break
+                if _is_key_limit_error(exc):
+                    limit_reached = True
+                    errors.append({
+                        "group_id": None, "group_name": None,
+                        "error": (
+                            f"上游 Key 数量已达上限，已停止创建；剩余 "
+                            f"{len(targets) - index - 1} 个分组将通过改绑轮换覆盖"
+                        ),
+                    })
+                    if progress:
+                        await progress(index + 1, len(targets), len(created), len(errors))
+                    break
             if progress:
                 await progress(index + 1, len(targets), len(created), len(errors))
         return session, {"created": created, "errors": errors, "requested": len(targets),
-                         "throttled": throttle.rate_limited > 0}
+                         "throttled": throttle.rate_limited > 0,
+                         "limit_reached": limit_reached}
 
-    # ------------------------------------------------------- 同步时自动建 Key
+    # ------------------------------------------------------- 同步时自动建 Key / 改绑
+
+    @staticmethod
+    def _max_keys(source):
+        try:
+            configured = int(source.get("max_keys") or settings.aihub_max_keys or DEFAULT_MAX_KEYS)
+        except (TypeError, ValueError):
+            configured = DEFAULT_MAX_KEYS
+        return max(1, configured)
+
+    async def _rebind_key_group(self, client, source, session, key_id, group_id):
+        return await self._authorized_put(
+            client, source, session, f"/api/v1/keys/{key_id}/group",
+            {"group_id": group_id},
+        )
+
+    @staticmethod
+    def _group_platform(group, entry=None):
+        platform = str(
+            (entry or {}).get("platform") or (group or {}).get("platform") or ""
+        ).strip().lower()
+        return platform or "other"
+
+    @classmethod
+    def _allocate_platform_targets(cls, groups_by_id, active_group_ids, hall,
+                                   max_keys, excluded_ids=()):
+        """按平台做保底 + 比例配额分配，返回 (quotas, target_ids, ordered_targets, by_platform)。"""
+        by_platform = {}
+        for group_id, group in groups_by_id.items():
+            if group_id not in active_group_ids or group_id in excluded_ids:
+                continue
+            entry = hall.get(group_id) or {}
+            if participation_reason(entry):
+                continue
+            platform = cls._group_platform(group, entry)
+            by_platform.setdefault(platform, []).append(
+                (_auto_create_rank(entry), group_id, group)
+            )
+        for items in by_platform.values():
+            items.sort(key=lambda item: (item[0], item[1]))
+        total = sum(len(items) for items in by_platform.values())
+        if total <= max_keys:
+            quotas = {platform: len(items) for platform, items in by_platform.items()}
+        elif max_keys <= len(by_platform):
+            ordered = sorted(
+                by_platform.items(),
+                key=lambda kv: (kv[1][0][0], kv[0]),
+            )
+            quotas = {
+                platform: (1 if idx < max_keys else 0)
+                for idx, (platform, _items) in enumerate(ordered)
+            }
+        else:
+            floor_limit = min(
+                PLATFORM_QUOTA_FLOOR, max(1, max_keys // (len(by_platform) * 2)),
+            )
+            quotas = {
+                platform: min(len(items), floor_limit)
+                for platform, items in by_platform.items()
+            }
+            remaining_budget = max_keys - sum(quotas.values())
+            rem_counts = {
+                platform: len(items) - quotas[platform]
+                for platform, items in by_platform.items()
+                if len(items) > quotas[platform]
+            }
+            total_rem = sum(rem_counts.values())
+            if remaining_budget > 0 and total_rem > 0:
+                exact = {
+                    platform: remaining_budget * count / total_rem
+                    for platform, count in rem_counts.items()
+                }
+                added = {
+                    platform: min(rem_counts[platform], int(val))
+                    for platform, val in exact.items()
+                }
+                for platform, inc in added.items():
+                    quotas[platform] += inc
+                leftover = remaining_budget - sum(added.values())
+                if leftover > 0:
+                    remainders = sorted(
+                        rem_counts.keys(),
+                        key=lambda p: (exact[p] - int(exact[p]), rem_counts[p], p),
+                        reverse=True,
+                    )
+                    for platform in remainders:
+                        if leftover <= 0:
+                            break
+                        if quotas[platform] < len(by_platform[platform]):
+                            quotas[platform] += 1
+                            leftover -= 1
+        target_ids = set()
+        ordered_targets = []
+        for platform, items in by_platform.items():
+            for rank, group_id, group in items[:quotas.get(platform, 0)]:
+                target_ids.add(group_id)
+                ordered_targets.append((rank, group_id, group, platform))
+        ordered_targets.sort(key=lambda item: (item[0], item[1]))
+        return quotas, target_ids, ordered_targets, by_platform
+
+    async def _reconcile_keys_for_passed_groups(self, client, source, session,
+                                                groups_by_id, active_group_ids,
+                                                keys, stale_keys, hall):
+        """在启用自动补齐时协调号池 Key：优先改绑复用，未满上限时再新建。
+
+        1. 按平台做保底 + 比例分配，在 ``max_keys``（默认 200）内为每个有
+           ``passed`` 分组的平台保留头部名额，避免单一低价平台挤占全部槽位。
+        2. 大厅连续两轮不通过/已下线的 active Key 优先改绑给未覆盖的目标分组；
+           同组重复 Key、本地连续失败熔断 Key（优先同平台替补）以及超出平台
+           配额或排名靠后的尾部 Key，均通过 ``PUT /api/v1/keys/{id}/group``
+           改绑轮换。
+        3. 账号未满上限时，在剩余配额内继续为缺失的目标分组自动建 Key。
+        """
+        now = time.time()
+        max_keys = self._max_keys(source)
+        cooldown_active = float(source.get("auto_create_cooldown_until") or 0) > now
+        attempts = {
+            str(group_id): attempt
+            for group_id, attempt in (source.get("auto_create_attempts") or {}).items()
+            if isinstance(attempt, dict)
+            and now - float(attempt.get("at") or 0) < AUTO_CREATE_RETRY_COOLDOWN
+        }
+        rebind_cooldowns = {
+            str(group_id): float(until)
+            for group_id, until in (source.get("rebind_group_cooldowns") or {}).items()
+            if float(until or 0) > now
+        }
+        excluded_ids = set(attempts) | set(rebind_cooldowns)
+        stale_ids = {str(item["id"]) for item in stale_keys}
+        covered_groups = {
+            str(item.get("group_id"))
+            for item in keys
+            if isinstance(item, dict)
+            and item.get("status") == "active"
+            and item.get("group_id") is not None
+            and str(item.get("id")) not in stale_ids
+        }
+        _quotas, target_ids, ordered_targets, by_platform = (
+            self._allocate_platform_targets(
+                groups_by_id, active_group_ids, hall, max_keys, excluded_ids,
+            )
+        )
+        uncovered_targets = [
+            item for item in ordered_targets if item[1] not in covered_groups
+        ]
+
+        if not cooldown_active and (uncovered_targets or by_platform):
+            runtime_health = source.get("_runtime_key_health")
+            runtime_health = runtime_health if isinstance(runtime_health, dict) else {}
+
+            stale_donors = [
+                item for item in stale_keys
+                if item.get("status") == "active"
+            ]
+            group_active_keys = {}
+            for item in keys:
+                if (not isinstance(item, dict) or item.get("id") is None
+                        or item.get("group_id") is None
+                        or item.get("status") != "active"
+                        or str(item.get("id")) in stale_ids):
+                    continue
+                gid = str(item.get("group_id"))
+                group_active_keys.setdefault(gid, []).append(item)
+
+            duplicate_donors = []
+            unhealthy_donors = []
+            outranked_donors = []
+            at_capacity = len(keys) >= max_keys
+            for gid, group_items in group_active_keys.items():
+                if len(group_items) > 1:
+                    group_items.sort(
+                        key=lambda it: (
+                            int((runtime_health.get(it.get("key") or "") or {}).get("consecutive_failures") or 0),
+                            bool((runtime_health.get(it.get("key") or "") or {}).get("cooled")),
+                        )
+                    )
+                    duplicate_donors.extend(group_items[1:])
+                primary = group_items[0]
+                health = runtime_health.get(primary.get("key") or "") or {}
+                failures = int(health.get("consecutive_failures") or 0)
+                entry = hall.get(gid) or {}
+                rank = _auto_create_rank(entry)
+                platform = self._group_platform(groups_by_id.get(gid), entry)
+                if health.get("cooled") and failures >= REBIND_UNHEALTHY_FAILURES:
+                    unhealthy_donors.append((failures, rank, platform, primary))
+                elif at_capacity and gid not in target_ids:
+                    outranked_donors.append((rank, gid, primary))
+
+            unhealthy_donors.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            outranked_donors.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+            pairs = []
+            used_target_ids = set()
+
+            def _next_target(preferred_platform=None, allow_outside_quota=False):
+                if preferred_platform:
+                    for _rank, gid, group, plat in uncovered_targets:
+                        if plat == preferred_platform and gid not in used_target_ids:
+                            used_target_ids.add(gid)
+                            return group
+                    if allow_outside_quota:
+                        for _rank, gid, group in by_platform.get(preferred_platform, ()):
+                            if gid not in covered_groups and gid not in used_target_ids:
+                                used_target_ids.add(gid)
+                                return group
+                for _rank, gid, group, _plat in uncovered_targets:
+                    if gid not in used_target_ids:
+                        used_target_ids.add(gid)
+                        return group
+                return None
+
+            for donor in stale_donors:
+                if len(pairs) >= REBIND_MAX_PER_ROUND:
+                    break
+                target = _next_target()
+                if target is None:
+                    break
+                pairs.append((donor, target, "stale"))
+            for donor in duplicate_donors:
+                if len(pairs) >= REBIND_MAX_PER_ROUND:
+                    break
+                target = _next_target()
+                if target is None:
+                    break
+                pairs.append((donor, target, "duplicate"))
+            for _failures, _rank, donor_platform, donor in unhealthy_donors:
+                if len(pairs) >= REBIND_MAX_PER_ROUND:
+                    break
+                target = _next_target(
+                    preferred_platform=donor_platform, allow_outside_quota=True,
+                )
+                if target is None:
+                    break
+                pairs.append((donor, target, "unhealthy"))
+            for _donor_rank, _gid, donor in outranked_donors:
+                if len(pairs) >= REBIND_MAX_PER_ROUND:
+                    break
+                target = _next_target()
+                if target is None:
+                    break
+                pairs.append((donor, target, "outranked"))
+
+            if pairs:
+                throttle = WriteThrottle(write_delay(
+                    {"delay_seconds": settings.key_pool_create_delay},
+                    settings.key_pool_create_delay,
+                ))
+                rebound = 0
+                rebind_errors = 0
+                for donor, target_group, reason in pairs:
+                    await throttle.before()
+                    old_gid = str(donor.get("group_id"))
+                    target_gid = str(target_group["id"])
+                    try:
+                        session, _ = await self._rebind_key_group(
+                            client, source, session, donor["id"], target_group["id"],
+                        )
+                        donor["group_id"] = target_group["id"]
+                        donor.pop("group", None)
+                        stale_ids.discard(str(donor["id"]))
+                        attempts.pop(target_gid, None)
+                        if reason == "unhealthy":
+                            rebind_cooldowns[old_gid] = now + REBIND_UNHEALTHY_COOLDOWN
+                        rebound += 1
+                        throttle.on_success()
+                    except Exception as exc:
+                        rebind_errors += 1
+                        attempts[target_gid] = {
+                            "at": now, "error": str(exc)[:200],
+                        }
+                        logger.warning(
+                            f"AIHub 改绑 Key 分组失败: upstream={source['base_url']} "
+                            f"source_key_id={donor['id']} target_group={target_gid} "
+                            f"reason={reason} error={exc}"
+                        )
+                        if is_rate_limited(exc):
+                            throttle.on_rate_limited()
+                            source["auto_create_cooldown_until"] = (
+                                now + AUTO_CREATE_RATE_LIMIT_COOLDOWN
+                            )
+                            break
+                if rebound:
+                    logger.info(
+                        f"AIHub 改绑 Key 分组完成: upstream={source['base_url']} "
+                        f"rebound={rebound} errors={rebind_errors}"
+                    )
+
+        source["auto_create_attempts"] = attempts
+        source["rebind_group_cooldowns"] = rebind_cooldowns
+
+        remaining_stale = [
+            item for item in stale_keys if str(item.get("id")) in stale_ids
+        ]
+        session, deleted = await self._delete_keys(client, source, session, remaining_stale)
+        if deleted:
+            logger.info(
+                f"AIHub 失效/不可用分组 Key 已自动删除: upstream={source['base_url']} "
+                f"count={deleted}"
+            )
+        remaining_stale_ids = {str(item["id"]) for item in remaining_stale}
+        keys = [item for item in keys if str(item.get("id")) not in remaining_stale_ids]
+        undeleted_count = max(0, len(remaining_stale) - deleted)
+
+        if len(keys) + undeleted_count < max_keys:
+            session, created = await self._auto_create_missing(
+                client, source, session, groups_by_id, active_group_ids, keys, hall,
+                max_keys=max(1, max_keys - undeleted_count),
+                rebind_cooldowns=rebind_cooldowns,
+            )
+            if created:
+                # 新建的 Key 只有列表接口会返回完整值，重新拉取一次让它们在
+                # 本轮同步立即进入号池。
+                session, keys = await self._fetch_all_keys(client, source, session)
+        else:
+            source["auto_create_pending"] = 0
+        return session, keys
 
     async def _auto_create_missing(self, client, source, session, groups_by_id,
-                                   active_group_ids, keys, hall):
-        """为“检测通过但没有 Key”的分组自动建 Key。
-
-        候选沿用 :func:`participation_reason`：大厅收录、未下架且模型检测为
-        `passed`，``available`` 仍不参与，避免探针抖动导致反复建删。按有效
-        倍率从低到高排序，每轮最多建 ``AUTO_CREATE_MAX_PER_ROUND`` 个，失败
-        分组进入冷却；命中账号级限流时整轮冷却并把剩余数量记入状态。
-        """
+                                   active_group_ids, keys, hall,
+                                   max_keys=None, rebind_cooldowns=None):
+        """为“检测通过但没有 Key”的目标分组自动建 Key。"""
+        if max_keys is None:
+            max_keys = self._max_keys(source)
+        remaining_slots = max(0, max_keys - len(keys))
+        if remaining_slots <= 0:
+            source["auto_create_pending"] = 0
+            return session, 0
         counts = {}
         for item in keys:
             group_id = item.get("group_id") if isinstance(item, dict) else None
@@ -628,19 +992,23 @@ class AIHubAdapter(Sub2APIAdapter):
             if isinstance(attempt, dict)
             and now - float(attempt.get("at") or 0) < AUTO_CREATE_RETRY_COOLDOWN
         }
-        candidates = []
-        for group_id, group in groups_by_id.items():
-            if group_id not in active_group_ids or counts.get(group_id):
-                continue
-            entry = hall.get(group_id) or {}
-            if participation_reason(entry):
-                continue
-            if group_id in attempts:
-                continue
-            candidates.append((_auto_create_rank(entry), group_id, group))
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        targets = [group for _rank, _group_id, group in
-                   candidates[:AUTO_CREATE_MAX_PER_ROUND]]
+        blocked_rebind = {
+            str(gid) for gid, until in (rebind_cooldowns or {}).items()
+            if float(until or 0) > now
+        }
+        excluded_ids = set(attempts) | blocked_rebind
+        _quotas, _target_ids, ordered_targets, _by_platform = (
+            self._allocate_platform_targets(
+                groups_by_id, active_group_ids, hall, max_keys, excluded_ids,
+            )
+        )
+        candidates = [
+            (rank, group_id, group)
+            for rank, group_id, group, _plat in ordered_targets
+            if not counts.get(group_id)
+        ]
+        round_limit = min(AUTO_CREATE_MAX_PER_ROUND, remaining_slots)
+        targets = [group for _rank, _group_id, group in candidates[:round_limit]]
         if not targets:
             source["auto_create_attempts"] = attempts
             source["auto_create_pending"] = 0
@@ -670,7 +1038,11 @@ class AIHubAdapter(Sub2APIAdapter):
                 (errors[0] if errors else {}).get("error") or "",
             )
         )
-        source["auto_create_pending"] = max(0, len(candidates) - len(created))
+        if result.get("limit_reached"):
+            source["auto_create_pending"] = 0
+        else:
+            effective_total = min(len(candidates), remaining_slots)
+            source["auto_create_pending"] = max(0, effective_total - len(created))
         if result.get("throttled"):
             source["auto_create_cooldown_until"] = (
                 now + AUTO_CREATE_RATE_LIMIT_COOLDOWN

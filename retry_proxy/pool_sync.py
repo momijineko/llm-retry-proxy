@@ -679,8 +679,21 @@ class PoolSyncManager:
         if not adapter.connected(source.get("session") or {}):
             raise PoolSyncError("该连接尚未登录")
         source["last_attempt_at"] = _now_iso()
+        pool = self.pools.get(self._pool_url(source))
+        if pool is not None:
+            now = time.time()
+            source["_runtime_key_health"] = {
+                entry.key: {
+                    "consecutive_failures": int(getattr(entry, "consecutive_failures", 0) or 0),
+                    "cooled": float(getattr(entry, "cooldown_until", 0) or 0) > now,
+                }
+                for entry in pool.entries
+            }
         try:
-            session, entries = await adapter.fetch(self.client, source, source.get("session") or {})
+            try:
+                session, entries = await adapter.fetch(self.client, source, source.get("session") or {})
+            finally:
+                source.pop("_runtime_key_health", None)
             source["session"] = session
             source["entries"] = self._merge_local_rules(source, entries)
             if (source.get("experience_source") or {}).get("url"):
@@ -1211,6 +1224,7 @@ class PoolSyncManager:
                     # 切换开关时丢弃冷却记录，否则先前失败的短暂阻塞会让刚
                     # 开启的自动补齐继续被跳过。
                     source["auto_create_attempts"] = {}
+                    source["rebind_group_cooldowns"] = {}
                     source["auto_create_pending"] = 0
                     source["auto_create_cooldown_until"] = 0
                 source["auto_create_keys"] = auto_create_keys

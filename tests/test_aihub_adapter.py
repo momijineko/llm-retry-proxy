@@ -90,7 +90,9 @@ class FakeAIHubClient:
         self.rates = rates or {}
         self.deleted = []
         self.created = []
+        self.rebound = []
         self.post_errors = {}
+        self.put_errors = {}
         self.hall_status = 200
         self.hall_headers = []
 
@@ -143,6 +145,21 @@ class FakeAIHubClient:
         created_key["name"] = json.get("name") or created_key["name"]
         self.keys.append(created_key)
         return api_response({"id": created_key["id"], "group_id": group_id})
+
+    async def put(self, url, json=None, headers=None, timeout=None):
+        if not url.endswith("/group") or "/api/v1/keys/" not in url:
+            raise AssertionError(url)
+        key_id = int(url.rsplit("/api/v1/keys/", 1)[-1].split("/", 1)[0])
+        group_id = json["group_id"]
+        if key_id in self.put_errors:
+            raise RuntimeError(self.put_errors[key_id])
+        self.rebound.append((key_id, group_id))
+        for item in self.keys:
+            if item.get("id") == key_id:
+                item["group_id"] = group_id
+                item.pop("group", None)
+                break
+        return api_response({"id": key_id, "group_id": group_id})
 
 
 def source():
@@ -730,3 +747,230 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(client.created, [1])
         self.assertEqual(state["auto_create_cooldown_until"], 0)
+
+    # ------------------------------------------------------- 改绑与 200 上限
+
+    async def test_auto_create_rebinds_stale_key_instead_of_delete_and_create(self):
+        adapter = AIHubAdapter()
+        stale_key = key(10, 1)
+        stale_key["name"] = "G1"
+        client = FakeAIHubClient(
+            groups=[group(1), group(2)],
+            keys=[stale_key],
+            hall=[hall_item(1, status="detection_failed"), hall_item(2, rate=0.2)],
+        )
+        state = source()
+        state["auto_create_keys"] = True
+
+        # 第一轮仅记录 pending，不删不改绑
+        await adapter.fetch(client, state, session())
+        self.assertEqual(client.deleted, [])
+        self.assertEqual(client.rebound, [])
+        self.assertEqual(client.created, [2])
+
+        # 组 3 新通过，组 1 连续两轮未通过 -> 直接把 key 10 改绑到组 3，不删不新建
+        client.created.clear()
+        client.groups.append(group(3))
+        client.hall.append(hall_item(3, rate=0.1))
+        _sess, entries = await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.rebound, [(10, 3)])
+        self.assertEqual(client.deleted, [])
+        self.assertEqual(client.created, [])
+        self.assertEqual({e["group_id"] for e in entries}, {2, 3})
+        rebound_entry = next(e for e in entries if e["group_id"] == 3)
+        self.assertEqual(rebound_entry["label"], "G3")
+
+    async def test_auto_create_respects_max_keys_and_rebinds_outranked_group(self):
+        adapter = AIHubAdapter()
+        # 已有 2 条 Key，达到上限 max_keys=2；组 3 有效倍率更低，应淘汰最贵的组 2
+        client = FakeAIHubClient(
+            groups=[group(1), group(2), group(3), group(4)],
+            keys=[key(10, 1), key(20, 2)],
+            hall=[
+                hall_item(1, effective=0.2),
+                hall_item(2, effective=0.9),
+                hall_item(3, effective=0.1),
+                hall_item(4, effective=1.5),
+            ],
+        )
+        state = source()
+        state["auto_create_keys"] = True
+        state["max_keys"] = 2
+
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            _sess, entries = await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.created, [])
+        self.assertEqual(client.rebound, [(20, 3)])
+        self.assertEqual(state["auto_create_pending"], 0)
+        self.assertEqual({e["group_id"] for e in entries}, {1, 3})
+
+    async def test_auto_create_rebinds_unhealthy_cooled_key_with_cooldown(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1), group(2), group(3)],
+            keys=[key(10, 1, "sk-10"), key(20, 2, "sk-20")],
+            hall=[
+                hall_item(1, effective=0.1),
+                hall_item(2, effective=0.2),
+                hall_item(3, effective=0.8),
+            ],
+        )
+        state = source()
+        state["auto_create_keys"] = True
+        state["max_keys"] = 2
+        state["_runtime_key_health"] = {
+            "sk-10": {"consecutive_failures": 4, "cooled": True},
+            "sk-20": {"consecutive_failures": 0, "cooled": False},
+        }
+
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            _sess, entries = await adapter.fetch(client, state, session())
+
+        # sk-10 连续失败且冷却中，即使组 1 名义有效倍率最低也会改绑到未覆盖的组 3
+        self.assertEqual(client.rebound, [(10, 3)])
+        self.assertIn("1", state["rebind_group_cooldowns"])
+        self.assertEqual({e["group_id"] for e in entries}, {2, 3})
+
+        # 下一轮即使组 3 暂时正常且组 1 更便宜，冷却期内也不会立刻乒乓切回组 1
+        client.rebound.clear()
+        state["_runtime_key_health"] = {}
+        await adapter.fetch(client, state, session())
+        self.assertEqual(client.rebound, [])
+
+    async def test_rebind_rate_limit_stops_and_sets_cooldown(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1), group(2), group(3)],
+            keys=[key(10, 1, "sk-10"), key(20, 2, "sk-20")],
+            hall=[
+                hall_item(1, effective=0.9),
+                hall_item(2, effective=0.8),
+                hall_item(3, effective=0.1),
+            ],
+        )
+        client.put_errors[10] = "too many requests (429)"
+        state = source()
+        state["auto_create_keys"] = True
+        state["max_keys"] = 2
+
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.rebound, [])
+        self.assertGreater(state["auto_create_cooldown_until"], time.time())
+        self.assertIn("3", state["auto_create_attempts"])
+
+    async def test_auto_create_stops_immediately_on_key_limit_error(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1), group(2), group(3)],
+            keys=[],
+            hall=[
+                hall_item(1, effective=0.1),
+                hall_item(2, effective=0.2),
+                hall_item(3, effective=0.3),
+            ],
+        )
+        client.post_errors[2] = "maximum API key limit reached"
+        state = source()
+        state["auto_create_keys"] = True
+
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.created, [1])
+        self.assertEqual(state["auto_create_pending"], 0)
+        self.assertIn("2", state["auto_create_attempts"])
+        self.assertNotIn("3", state["auto_create_attempts"])
+        self.assertEqual(state["auto_create_cooldown_until"], 0)
+
+    async def test_platform_quotas_guarantee_floor_and_proportional_share(self):
+        # 模拟 7 个平台共 42 个 passed 分组，但 max_keys=20；即使 openai 最便宜
+        # （0.01x），也不能把 20 个名额全占满，其余平台都应分到保底/比例名额。
+        platforms = [
+            ("openai", 18, 0.01),
+            ("anthropic", 6, 0.5),
+            ("deepseek", 5, 0.6),
+            ("zhipu", 4, 0.7),
+            ("kimi", 3, 0.8),
+            ("gemini", 3, 0.9),
+            ("grok", 3, 1.0),
+        ]
+        groups_list = []
+        hall_list = []
+        gid = 1
+        for plat, count, base_rate in platforms:
+            for idx in range(count):
+                g = group(gid, name=f"{plat}-{idx}")
+                g["platform"] = plat
+                h = hall_item(gid, effective=base_rate + idx * 0.001)
+                h["platform"] = plat
+                groups_list.append(g)
+                hall_list.append(h)
+                gid += 1
+
+        quotas, target_ids, _ordered, _by_plat = AIHubAdapter._allocate_platform_targets(
+            {str(g["id"]): g for g in groups_list},
+            {str(g["id"]) for g in groups_list},
+            {str(h["group_id"]): hall_entry(h) for h in hall_list},
+            max_keys=20,
+        )
+        self.assertEqual(sum(quotas.values()), 20)
+        self.assertEqual(len(target_ids), 20)
+        for plat, _count, _rate in platforms:
+            self.assertGreaterEqual(quotas[plat], 1, f"{plat} 不应被饿死")
+        self.assertGreater(quotas["openai"], quotas["grok"])
+
+    async def test_reconcile_rebalances_skewed_pool_and_prefers_same_platform_on_unhealthy(self):
+        adapter = AIHubAdapter()
+        # 已有 4 条 openai Key 占满 max_keys=4；但大厅有 openai(3) + anthropic(3)
+        # 按保底+比例各应得 2 个名额，因此应把 openai 尾部 2 条改绑给 anthropic。
+        groups_list = []
+        hall_list = []
+        for gid in (1, 2, 3, 4):
+            g = group(gid, name=f"oa-{gid}")
+            g["platform"] = "openai"
+            h = hall_item(gid, effective=0.05 * gid)
+            h["platform"] = "openai"
+            groups_list.append(g)
+            hall_list.append(h)
+        for gid in (101, 102, 103):
+            g = group(gid, name=f"claude-{gid}")
+            g["platform"] = "anthropic"
+            h = hall_item(gid, effective=0.5 + 0.1 * (gid - 100))
+            h["platform"] = "anthropic"
+            groups_list.append(g)
+            hall_list.append(h)
+
+        client = FakeAIHubClient(
+            groups=groups_list,
+            keys=[key(1, 1, "sk-1"), key(2, 2, "sk-2"), key(3, 3, "sk-3"), key(4, 4, "sk-4")],
+            hall=hall_list,
+        )
+        state = source()
+        state["auto_create_keys"] = True
+        state["max_keys"] = 4
+
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            _sess, entries = await adapter.fetch(client, state, session())
+
+        self.assertEqual(sorted(client.rebound), [(3, 102), (4, 101)])
+        platforms_in_pool = [e["platform"] for e in entries]
+        self.assertEqual(platforms_in_pool.count("openai"), 2)
+        self.assertEqual(platforms_in_pool.count("anthropic"), 2)
+
+        # 接下来若 anthropic 的 101 连续失败熔断，应优先改绑到同平台替补 103，而不是抢 openai
+        client.rebound.clear()
+        state["_runtime_key_health"] = {
+            "sk-4": {"consecutive_failures": 5, "cooled": True},
+        }
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            _sess, entries = await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.rebound, [(4, 103)])
+        platforms_in_pool = [e["platform"] for e in entries]
+        self.assertEqual(platforms_in_pool.count("anthropic"), 2)
+
+

@@ -272,6 +272,21 @@ class Sub2APIAdapter(PoolSyncAdapter):
             )
         return session, _unwrap(response)
 
+    async def _authorized_put(self, client, source, session, path, body, headers=None, retry=True):
+        if not session.get("access_token"):
+            session = await self._refresh(client, source, session)
+        request_headers = self._headers(session["access_token"], headers)
+        response = await client.put(
+            source["base_url"] + path, json=body, headers=request_headers, timeout=20,
+        )
+        if response.status_code == 401 and retry:
+            session["access_token"] = ""
+            session = await self._refresh(client, source, session)
+            return await self._authorized_put(
+                client, source, session, path, body, headers, retry=False,
+            )
+        return session, _unwrap(response)
+
     async def _authorized_delete(self, client, source, session, path, retry=True):
         if not session.get("access_token"):
             session = await self._refresh(client, source, session)
