@@ -36,31 +36,8 @@
 | `IP_BAN_STATE_FILE` | `LOG_DIR/.ip_bans.json` | 动态封禁状态文件，保证重启后封禁继续有效 |
 | `PROVIDER_ALIASES` | 空 | 统计 provider 显示别名，格式为 `from:to,from:to`；不会改变实际路由 |
 
-例如，直接封禁单个扫描来源及一个网段：
-
-```dotenv
-IP_BLACKLIST=152.32.129.213,198.51.100.0/24
-```
-
-黑名单在路由匹配和读取请求体之前执行，命中后 HTTP 返回 `403`，WebSocket
-以策略违规代码 `1008` 关闭，不会访问上游，也不会为每次被拒请求写日志。
-动态封禁默认检测同一 IP 在 10 秒内访问 20 个不同路径的 URL 扫描并临时封禁
-1 小时；重复请求同一路径不累计，且同名 API 端点在任意上游前缀下只计一次
-（例如 `/<前缀>/v1/models` 与 `/<前缀>/v1/sub2api/billing`）。监控类端点
-（`/v1/usage`、`/api/status`、`/api/log/token` 等，带不带前缀都一样）
-会先去掉路由前缀和 `vN`/`api` 段再计数，因此正常的号池探测和客户端
-按前缀逐个探测监控接口都不会被误封。触发时只写一条不含请求路径的动态封禁
-审计日志，之后的请求保持静默。将 `IP_AUTO_BAN_DURATION` 设为 `0` 改为永久封禁。
-状态文件仅保存 IP 和到期时间，不保存扫描路径。需要提前解除封禁时，用管理端鉴权
-调用 `GET /admin/ip-bans` 查看、`POST /admin/ip-bans/unban`（`{"ips": [...]}`，
-空数组表示全部）解除，无需重启。
-
-默认可信范围适用于本机 Nginx/Caddy 以及 Docker 172.x 代理网络。若服务不经过
-反向代理直接暴露公网，可将 `TRUSTED_PROXY_IPS` 设为空；使用其它容器网段或 CDN
-时，应改为实际反向代理的地址，
-并确保代理覆盖而不是原样保留来自公网请求的 `CF-Connecting-IP`、
-`X-Forwarded-For` 和 `X-Real-IP`。应用会从可信代理链右侧开始跳过可信地址，
-使用第一个非可信地址作为客户端 IP。配置变更后需要重启服务。
+- **黑名单与动态封禁**：`IP_BLACKLIST=152.32.129.213,198.51.100.0/24` 在路由前直接拦截（HTTP 403 / WS 1008）。动态封禁默认检测 10 秒内访问 20 个不同路径并封禁 1 小时（监控端点会先去前缀再计数，不误封正常探测）；可用管理端 `GET /admin/ip-bans` 查看、`POST /admin/ip-bans/unban`（`{"ips": [...]}`，空数组为全部）解封。
+- **可信代理**：仅在 `TRUSTED_PROXY_IPS` 内的直连代理才可信，应用会从代理链右侧跳过可信地址取真实客户端 IP；直接暴露公网时设为空。修改后需重启。
 
 ## 上游、路由与网络
 
@@ -194,6 +171,7 @@ ROUTE_HEADERS=/ocg:x-opencode-session=<uuid>,originator=opencode;/tr:x-api-versi
 | `KEY_POOL_EXPERIENCE_TIMEOUT` | `60` | 外部经验数据接口的单次请求超时（秒）；超时后保留上次成功调度 |
 | `KEY_POOL_CREATE_DELAY` | `1.5` | 批量创建 key 的限流间隔（秒）；命中限流后指数退避并停止本轮 |
 | `KEY_POOL_DELETE_DELAY` | `1.0` | 批量删除 key（含同步自动删除）的限流间隔（秒）；命中限流后停止本轮 |
+| `AIHUB_MAX_KEYS` | `200` | AIHub 单账号最大 Key 上限；超限后按平台配额通过改绑分组轮换 |
 | `KEY_POOL_SYNC_STATE_FILE` | `LOG_DIR/.key_pool_sync.json` | 同步连接、刷新令牌与最近成功号池的持久化文件 |
 | `KEY_POOL_SYNC_SECRET` | `ADMIN_PASSWORD` | 状态文件登录凭据和同步得到的完整上游 Key 的加密主密钥；留空时回退到 `ADMIN_PASSWORD`，两者均未设置则不加密（明文落盘，向后兼容） |
 
@@ -246,40 +224,14 @@ ROUTE_HEADERS=/ocg:x-opencode-session=<uuid>,originator=opencode;/tr:x-api-versi
 
 ## Docker 部署补充
 
-`compose.yaml` 会将 `LOG_DIR` 映射到宿主机的 `./logs`，并在未设置 `KEY_POOL_FILE` 时将其默认指向容器内的 `/app/key_pool.csv`。部署前请准备 `.env`；需要静态号池时复制 `key_pool.csv.example` 为 `key_pool.csv`。
+- `compose.yaml` 将 `./logs` 挂到 `/app/logs`，未设 `KEY_POOL_FILE` 时默认指向 `/app/key_pool.csv`。国内无代理环境可复制 `.env.cn.example` 为 `.env`。
+- 仅在 Linux 3.10 等旧内核 + Docker 19 出现 `can't start new thread` 时叠加兼容模板：`docker compose -f compose.yaml -f compose.legacy.yaml up -d --build`（现代环境勿用）。
+- 号池、在线同步与熔断状态保存在内存，生产部署**必须保持单 worker、单容器副本**。
 
-默认模板 `.env.example` 使用 Docker Hub；国内无代理环境可将完整模板
-`.env.cn.example` 复制为 `.env`，其中为 `DOCKER_REGISTRY` 预置了国内镜像站
-域名。`DOCKER_REGISTRY` 与 `PYTHON_BASE_IMAGE` 共同组成完整镜像地址。
+## 配置中心页面（`/settings`）
 
-Linux 旧内核（如 3.10）配合 Docker 19 时，默认 seccomp 规则可能使新版
-glibc 的 `clone3` 调用返回 `EPERM`，表现为 `can't start new thread`。仅在确认
-遇到该问题后叠加兼容模板：
+设置 `SETTINGS_PAGE_ENABLED=true` 并配置 `ADMIN_PASSWORD` 后重启启用：
 
-```bash
-docker compose -f compose.yaml -f compose.legacy.yaml up -d --build
-```
-
-`compose.legacy.yaml` 会将 `UVICORN_LOOP` 设为 `asyncio`，并通过
-`seccomp:unconfined` 关闭容器的系统调用过滤。后者会降低容器隔离强度，因此
-不应在现代内核或新版 Docker 环境中使用。
-
-号池、在线同步调度和熔断状态是进程内状态，生产部署必须保持单 Uvicorn worker、单容器副本。当前不支持通过多 worker 或多副本横向扩容；多个进程会各自持有不同的号池，并竞争写入同步状态文件。
-
-## 配置中心页面
-
-默认关闭：配置 `SETTINGS_PAGE_ENABLED=true` 后重启生效。关闭时 `/settings` 页面、`/admin/settings` 接口与三个面板的导航入口均不展示。
-
-配置 `ADMIN_PASSWORD` 后，可访问 `/settings` 在网页中查看和修改全部配置项（与 `.env.example` 全集一致）：
-
-- 每项展示三态：`.env` 文件值、当前生效值与默认值；未写入 `.env` 的项以默认值生效
-- 生效类别徽标：
-  - **立即生效**：保存后无需重启即对后续请求生效（重试、超时、DLP、号池熔断等运行时参数）
-  - **重启后生效**：保存到 `.env`，需重启进程生效（监听地址、路由、SSE2WS 等启动期固化配置）
-  - **重建镜像后生效**：构建期配置（`DOCKER_REGISTRY`、`PYTHON_BASE_IMAGE`、`PIP_INDEX_URL`），保存到 `.env` 后执行 `docker compose build` 重建镜像生效
-- 敏感项（`ADMIN_PASSWORD`、`ADMIN_TOKEN`、`PROXY_API_KEY`、`KEY_POOLS`、`KEY_POOL_SYNC_SECRET`）不回显明文，输入框留空表示不修改（仅点击"重置"才恢复默认）
-- 非敏感项清空输入框或点击"重置"即恢复默认值（从 `.env` 移除对应项）
-- 容器部署（`compose.yaml`）已把宿主机 `.env` 挂载到容器内 `/app/.env`：**重启后生效**项保存后直接持久化到宿主机文件，`docker compose up -d` 重建容器后经 `env_file` 重新注入生效
-- 若自定义 compose 未挂载 `.env`：**立即生效**项保存后仅内存热更新（重启容器后丢失）；**重启后生效**项保存无效（既不写文件也不改内存），页面保存时会给出对应提示，此时请在宿主机 `.env` 或 compose 环境变量中修改后重建容器
-
-注意：`LISTEN_HOST`、`KEY_POOL_FILE`、`LOG_DIR`、`TZ` 被 `compose.yaml` 的 `environment` 覆盖，修改 `.env` 对这四个键无效，需直接改 compose 文件。
+- **三态展示与生效类别**：展示 `.env` 值、当前生效值与默认值，分为「立即生效（热更新）」「重启后生效」「重建镜像后生效（`DOCKER_REGISTRY`、`PYTHON_BASE_IMAGE`、`PIP_INDEX_URL`）」。
+- **敏感项与重置**：敏感项不回显明文，留空表示不修改；非敏感项留空或点"重置"恢复默认值。
+- **Compose 挂载**：`compose.yaml` 已挂载宿主机 `.env` 到 `/app/.env`；`LISTEN_HOST`、`KEY_POOL_FILE`、`LOG_DIR`、`TZ` 由 compose `environment` 覆盖，需直接改 `compose.yaml`。

@@ -2,35 +2,23 @@
 
 [返回 README](../README.md)
 
-## 重试行为说明
+## 重试行为
 
-- 仅当上游返回 `RETRY_STATUS_CODES` 中的状态码时重试；其它状态码（含 200、普通 JSON 400、401 等）原样透传。号池请求收到 `Content-Type: text/html` 的 400 时例外：这类响应通常来自 nginx/CDN 而不是模型 API，代理会熔断当前 key/分组并切换到其它可用分组。开启 `RETRY_BROAD=on` 后，触发条件改为规则：5xx + 429 + 401/403 + 网络异常均重试+换key，无需维护状态码白名单。
-- **429 特殊处理**：429 使用 `RETRY_INTERVAL_429`（默认 5s）而非 `RETRY_INTERVAL`；若上游 429 响应携带 `Retry-After` 头（秒数或 HTTP 日期），则优先按该头等待。可通过 `RETRY_AFTER_MAX`（默认 `0`=不封顶）限制该头对重试等待和 key 熔断的贡献，避免异常巨大的 `Retry-After` 导致长时间等待；最终时长仍会受基础间隔、指数退避和基础熔断配置影响。
-- **429 指数退避**（默认开启，`RETRY_BACKOFF_429=true`）：连续收到 429 时，等待时间按 `5→10→20→40→60s` 指数递增（基数 = `RETRY_INTERVAL_429`，倍率 = 2，上限 = `RETRY_BACKOFF_MAX_429`），并叠加 ±20% 随机抖动（jitter）以避免多 Agent 同步重试导致 429 雪崩。`Retry-After` 头仍优先，退避值取 `max(Retry-After, 指数退避值)`。设为 `false` 可回退到固定间隔模式。收到非 429 的重试状态码会重置 429 退避计数器。
-- **非429 指数退避**（默认关闭，`RETRY_BACKOFF=false`）：开启后，连续收到 503/502/504/529 等非429重试状态码时，等待时间按 `1→2→4→8→16→32→60s` 指数递增（基数 = `RETRY_INTERVAL`，倍率 = 2，上限 = `RETRY_BACKOFF_MAX`），同样含 ±20% 抖动。关闭时保持固定 `RETRY_INTERVAL` 行为。收到 429 会重置非429退避计数器。
-- 对于流式请求：先读取上游响应头与状态码，若为 503 则丢弃 body 并重试；一旦上游开始返回 200 并流式输出，中途断流**不**重试（已向客户端发送部分数据，重试会导致内容错乱）。流式 Responses 请求收到 2xx 响应头时只记录“响应头已建立”，代理会继续检查 SSE 是否以 `response.completed` 或 `response.incomplete` 结束；缺少终止事件、出现错误事件、传输中断或返回非 SSE 内容时，最终日志和统计会标记为流失败。下游客户端在终止事件前结束连接时单独记为客户端取消，不作为 key 故障；若终止事件已经收到，则随后发生的连接取消不会覆盖已确认的流结果。
-- Responses API 整笔请求等待上游响应头有独立的硬上限 `RESPONSES_HEADER_TIMEOUT`（默认 120 秒），预算内照常重试或换 key；到期后取消所有在飞请求并返回 503，防止连接仍有底层活动但业务响应长期不返回。
-- 对正文明确指定 `stream=true` 且请求体不超过 `RESPONSES_ATTEMPT_HEADER_TIMEOUT_BODY_LIMIT`（默认 1 MiB）的 Responses 号池请求，单个 key 等待上游响应头还受 `RESPONSES_ATTEMPT_HEADER_TIMEOUT`（默认 15 秒）限制；超时会取消该次尝试并在本请求内换 key，但不会据此全局熔断 key。更大的请求只使用整笔 `RESPONSES_HEADER_TIMEOUT`。非流式请求也不使用这个短上限。
-- 所有 `RETRY_STATUS_CODES` 中的 5xx（含 502/503/504/524）均按普通上游错误处理：熔断当前 key（`KEY_COOLDOWN_5XX`）并在有其它可用 key 时切换，全部 key 熔断则等待冷却后重试；不区分是否经过 Cloudflare。Responses SSE 内只有明确的 `401/403/429` 错误会熔断 key；普通服务端错误、传输中断、协议损坏或缺少终止事件只影响当前请求。
-- 下游在等待或换 key 期间主动取消请求时，代理会停止后续重试，并取消 `race` / `stagger` 模式下所有仍在飞的上游请求。
-- 请求异常（连接超时、网络断开等）同样会重试。
-- 达到 `MAX_RETRIES` 后返回一个 503 JSON 错误给客户端；`MAX_RETRIES=0` 时永不放弃。
+- **触发条件**：默认仅重试 `RETRY_STATUS_CODES`（`503,502,504,524,529,429`）与连接/网络异常；其余状态码（如 200、JSON 400、401）原样透传。例外：号池请求收到 `text/html` 的 400（多为网关/CDN 故障）会熔断当前 Key 并切换分组。开启 `RETRY_BROAD=on` 后，5xx、429、401/403 与网络异常均触发重试/换 Key。
+- **429 退避**：使用 `RETRY_INTERVAL_429`（默认 5s），默认开启指数退避（`RETRY_BACKOFF_429=true`，`5→10→20→40→60s`，含 ±20% 抖动）；若上游返回 `Retry-After`，取 `max(Retry-After, 退避值)`，可用 `RETRY_AFTER_MAX` 封顶。
+- **非 429 退避**：使用 `RETRY_INTERVAL`（默认 1s），`RETRY_BACKOFF=true` 时开启指数退避（上限 `RETRY_BACKOFF_MAX`）。收到 429 与非 429 会互相重置对方的退避计数。
+- **SSE 流式响应**：仅在收到响应头之前重试；一旦开始流式输出，中途断流不再重试。Responses 流会检查是否以 `response.completed` / `response.incomplete` 结束，SSE 内仅明确 `401/403/429` 会熔断 Key。
+- **Responses 首响超时**：整笔请求等待响应头上限 `RESPONSES_HEADER_TIMEOUT`（默认 120s）；流式号池请求（请求体 ≤ `RESPONSES_ATTEMPT_HEADER_TIMEOUT_BODY_LIMIT` 默认 1 MiB）单个 Key 还有短上限 `RESPONSES_ATTEMPT_HEADER_TIMEOUT`（默认 15s），超时仅在本请求内换 Key，不写全局熔断。
+- **上限与取消**：客户端断开时立即取消全部在飞请求；达到 `MAX_RETRIES` 返回 503 JSON（`0` = 无限重试）。
 
 ## 竞速模式（`HEDGE_MODE`）
 
-普通请求使用 `HEDGE_MODE`；使用号池的请求固定使用 `off`（串行），因为号池的退避和熔断状态按 key 单独维护。这样可以让非号池请求使用 `stagger`，同时避免号池请求一次并发发出多个请求。
+号池请求固定串行（`off`），普通请求可选：
 
-串行模式（`off`）下，每次只发一个请求，拿到 503 后等待间隔再发下一个。竞速模式则**同时发多个请求，谁先 200 谁赢**：
-
-**`HEDGE_MODE=race`（请求竞速）**：每轮一次性发 `MAX_CONCURRENT` 个请求，第一个返回 200 的胜出，其余立即取消。全部失败则等待间隔后下一轮。简单粗暴，最快命中，但对上游压力最大。
-
-**`HEDGE_MODE=stagger`（滚动竞速）**：按 `RETRY_INTERVAL` 间隔交错发请求，不一次性全打满。任意一个返回 200 → 立即取消所有在飞请求。某个请求失败后，补发也必须经过同一个间隔门控，每次最多补发一个；非429错误默认等待 `RETRY_INTERVAL`，`RETRY_BACKOFF=true` 时按指数退避，429 按 `RETRY_INTERVAL_429` 或 `Retry-After` 退避。`MAX_CONCURRENT` 限制同时在飞的上限。
-
-| 特性 | `off` | `race` | `stagger` |
+| 模式 | 并发策略 | 命中速度 | 上游压力 |
 |---|---|---|---|
-| 并发 | 串行，1 个 | 每轮 N 个齐发 | 交错，逐步增长 |
-| 命中速度 | 最慢 | 最快 | 中等 |
-| 上游压力 | 最低 | 最高 | 中等 |
-| 适用场景 | 稳定上游 | 间歇 503，求快 | 间歇 503，求稳 |
+| `off` | 串行，每次 1 个 | 最慢 | 最低 |
+| `race` | 每轮并发 `MAX_CONCURRENT` 个，先 200 者胜 | 最快 | 最高 |
+| `stagger` | 按间隔交错补发，上限 `MAX_CONCURRENT` 个在飞 | 中等 | 中等 |
 
-> **可用率口径**：统计面板区分两个口径——**上游可用率**（首次尝试即成功的请求占比，`retries==0 && final_status<400`，反映上游本身健康度）与**下游可用率**（经重试后最终返回客户端成功的占比，`final_status<400`，反映代理后的最终效果）。两者差值即为重试挽救的请求数。
+> **可用率口径**：**上游可用率** = 首次尝试即成功占比（`retries==0 && final_status<400`）；**下游可用率** = 重试后最终成功占比（`final_status<400`）。
