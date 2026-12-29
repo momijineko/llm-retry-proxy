@@ -798,7 +798,9 @@ class AIHubAdapter(Sub2APIAdapter):
                 "image_group": True,
                 "image_prices": image_prices,
                 "model_patterns": _image_model_patterns(None, entry),
-                "model_list_known": True,
+                # 先用大厅卡片兜底；/v1/models 缓存存在时必须取真实全量模型列表，
+                # 不能用大厅卡片子集预先过滤掉卡片未展示但实际支持的模型。
+                "model_list_known": False,
             }
             if unhealthy:
                 image_caps["rejected_models"] = sorted(
@@ -975,9 +977,70 @@ class AIHubAdapter(Sub2APIAdapter):
         ).strip().lower()
         return platform or "other"
 
+    @staticmethod
+    def _pick_image_targets(items, quota, hall, model_cache=None):
+        """图片配额内先覆盖全部图片模型，再按成本排序保留便宜分组。"""
+        quota = min(max(0, quota), len(items))
+        if quota >= len(items):
+            return list(items)
+        cache = model_cache if isinstance(model_cache, dict) else {}
+
+        def models_of(item):
+            cached = cache.get(str(item[1]))
+            if isinstance(cached, list) and cached:
+                return {str(m).strip().lower() for m in cached if str(m).strip()}
+            entry = hall.get(str(item[1])) or {}
+            return set(entry.get("image_models") or ())
+
+        model_sets = {str(item[1]): models_of(item) for item in items}
+        desired = set().union(*model_sets.values()) if model_sets else set()
+        chosen = list(items[:quota])
+        chosen_ids = {str(item[1]) for item in chosen}
+        for _ in range(len(items)):
+            covered = (
+                set().union(*(model_sets[gid] for gid in chosen_ids))
+                if chosen_ids else set()
+            )
+            missing = desired - covered
+            if not missing:
+                break
+            covering = [
+                item for item in items
+                if str(item[1]) not in chosen_ids
+                and model_sets[str(item[1])] & missing
+            ]
+            if not covering:
+                break
+            best = min(
+                covering,
+                key=lambda item: (
+                    -len(model_sets[str(item[1])] & missing), item[0], str(item[1]),
+                ),
+            )
+            best_models = model_sets[str(best[1])]
+            best_pos = None
+            best_cost = None
+            for pos, item in enumerate(chosen):
+                other_ids = chosen_ids - {str(item[1])}
+                after = set().union(
+                    *(model_sets[gid] for gid in other_ids),
+                    best_models,
+                )
+                if len(desired - after) < len(missing):
+                    if best_cost is None or item[0] > best_cost:
+                        best_cost = item[0]
+                        best_pos = pos
+            if best_pos is None:
+                break
+            removed = chosen.pop(best_pos)
+            chosen_ids.discard(str(removed[1]))
+            chosen.append(best)
+            chosen_ids.add(str(best[1]))
+        return sorted(chosen, key=lambda item: (item[0], str(item[1])))
+
     @classmethod
     def _allocate_platform_targets(cls, groups_by_id, active_group_ids, hall,
-                                   max_keys, excluded_ids=()):
+                                   max_keys, excluded_ids=(), model_cache=None):
         """按平台做保底 + 比例配额分配，返回 (quotas, target_ids, ordered_targets, by_platform)。"""
         by_platform = {}
         for group_id, group in groups_by_id.items():
@@ -1046,7 +1109,14 @@ class AIHubAdapter(Sub2APIAdapter):
         target_ids = set()
         ordered_targets = []
         for platform, items in by_platform.items():
-            for rank, group_id, group in items[:quotas.get(platform, 0)]:
+            picked = (
+                cls._pick_image_targets(
+                    items, quotas.get(platform, 0), hall, model_cache,
+                )
+                if platform == IMAGE_GROUP_PLATFORM
+                else items[:quotas.get(platform, 0)]
+            )
+            for rank, group_id, group in picked:
                 target_ids.add(group_id)
                 ordered_targets.append((rank, group_id, group, platform))
         ordered_targets.sort(key=lambda item: (item[0], item[1]))
@@ -1092,6 +1162,7 @@ class AIHubAdapter(Sub2APIAdapter):
         _quotas, target_ids, ordered_targets, by_platform = (
             self._allocate_platform_targets(
                 groups_by_id, active_group_ids, hall, max_keys, excluded_ids,
+                model_cache=source.get("group_model_cache"),
             )
         )
         uncovered_targets = [
@@ -1303,6 +1374,7 @@ class AIHubAdapter(Sub2APIAdapter):
         _quotas, _target_ids, ordered_targets, _by_platform = (
             self._allocate_platform_targets(
                 groups_by_id, active_group_ids, hall, max_keys, excluded_ids,
+                model_cache=source.get("group_model_cache"),
             )
         )
         candidates = [

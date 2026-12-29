@@ -1188,6 +1188,7 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
             by_group["101"]["routing_capabilities"]["image_prices"],
             {"1k": 0.05, "2k": 0.06, "4k": 0.08},
         )
+        self.assertTrue(by_group["101"]["routing_capabilities"]["model_list_known"])
         self.assertFalse(by_group["1"]["routing_capabilities"].get("image_group", False))
 
         _sess, cat = await adapter.catalog(client, state, session())
@@ -1266,3 +1267,53 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
         # 虽然文本组 3 倍率更低且也未覆盖，图片 Key 仍优先改绑到未覆盖图片组 2
         self.assertIn((11, 2), client.rebound)
         self.assertNotIn((11, 3), client.rebound)
+
+    def test_image_target_allocation_covers_unique_models(self):
+        groups_by_id = {}
+        hall = {}
+        # 3 个便宜的同质图片组（都只有 gpt-image-2），1 个贵但独有 2.6-flare 的组
+        specs = [
+            (1, 0.01, ["gpt-image-2"]),
+            (2, 0.02, ["gpt-image-2"]),
+            (3, 0.03, ["gpt-image-2"]),
+            (4, 0.04, ["gpt-image-2", "gpt-image-2.6-flare"]),
+        ]
+        for gid, price, models in specs:
+            groups_by_id[str(gid)] = group(gid)
+            hall[str(gid)] = hall_entry(hall_item(
+                gid, no_detection=True, supplier_image=True, image_price=price,
+                cards=[(m, "healthy") for m in models],
+            ))
+        # 再加 10 个文本组让 max_keys 触发按平台配额（图片桶配额约 2）
+        for gid in range(10, 20):
+            groups_by_id[str(gid)] = group(gid)
+            hall[str(gid)] = hall_entry(hall_item(gid, rate=0.05))
+
+        quotas, target_ids, _ordered, _by = AIHubAdapter._allocate_platform_targets(
+            groups_by_id, set(groups_by_id), hall, max_keys=10,
+        )
+        image_quota = quotas[IMAGE_GROUP_PLATFORM]
+        self.assertGreaterEqual(image_quota, 1)
+        self.assertIn("4", target_ids)  # 贵但覆盖独有的 2.6-flare，不能被纯价格挤掉
+        # 且其余名额仍保留最便宜的同质组
+        self.assertIn("1", target_ids)
+
+    async def test_image_group_model_patterns_use_full_model_cache(self):
+        adapter = AIHubAdapter()
+        cards = [("gpt-image-2", "healthy")]  # 大厅卡片只展示部分模型
+        client = FakeAIHubClient(
+            groups=[group(101, name="img")],
+            keys=[key(11, 101, "sk-i101")],
+            hall=[hall_item(101, no_detection=True, supplier_image=True,
+                            image_price=0.02, cards=cards)],
+        )
+        state = source()
+        state["group_model_cache"] = {
+            "101": ["gpt-image-2", "gpt-image-2.6-flare", "gpt-image-2.5", "gpt-5.4"],
+        }
+        _sess, entries = await adapter.fetch(client, state, session())
+        caps = entries[0]["routing_capabilities"]
+        self.assertTrue(caps["model_list_known"])
+        self.assertIn("gpt-image-2.6-flare", caps["model_patterns"])
+        self.assertIn("gpt-image-2.5", caps["model_patterns"])
+        self.assertNotIn("gpt-5.4", caps["model_patterns"])
