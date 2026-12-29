@@ -11,7 +11,8 @@
 
 - 通用反向代理与 SSE 流式透传（重试仅发生在首字节前），响应头附带 `X-Forward-Attempts`
 - `503/502/504/529/429` 自动重试（固定间隔、指数退避、`Retry-After`）与最大重试保护
-- 多上游前缀路由（`EXTRA_UPSTREAMS`）、号池多 Key 降级与在线同步（Sub2API / AIHub / New API）
+- 多上游前缀路由（`EXTRA_UPSTREAMS`）、号池多 Key 降级与在线同步（Sub2API / AIHub / New API）、按端点与模型能力选路
+- Responses → Messages 协议翻译：Claude 分组也能接 Codex 等 Responses 客户端（HTTP 与 WS 桥接均生效）
 - Codex Responses WebSocket 双向桥接（`SSE2WS_MODE=bridge`）
 - 按天 JSONL 明细日志、DLP 脱敏拦截、可视化分析面板（`/stats`、`/logs`、`/requests`、`/settings`）
 

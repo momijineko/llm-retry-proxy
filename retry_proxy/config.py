@@ -389,9 +389,15 @@ def require_admin(request: Request):
 def can_use_key_pool(headers) -> bool:
     if not settings.proxy_api_key:
         return True
+    expected = settings.proxy_api_key
     scheme, _, credential = headers.get("authorization", "").partition(" ")
-    return bool(scheme.lower() == "bearer" and credential
-                and secrets.compare_digest(credential, settings.proxy_api_key))
+    if scheme.lower() == "bearer" and credential and secrets.compare_digest(
+            credential, expected):
+        return True
+    # Anthropic 原生客户端（Claude Code / Anthropic SDK）用 x-api-key 携带
+    # 凭据；只认 Authorization 会把它们当成透传请求，把代理凭据发给上游。
+    api_key = str(headers.get("x-api-key", "") or "").strip()
+    return bool(api_key and secrets.compare_digest(api_key, expected))
 
 
 def should_retry_status(status: int) -> bool:

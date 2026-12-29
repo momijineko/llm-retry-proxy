@@ -39,6 +39,7 @@ from .api import (
     parse_request_session_id,
 )
 from .config import can_use_key_pool, logger, settings
+from . import protocol
 from .dlp import inspect_json_body
 from .key_pool import KEY_POOLS
 from .retry import _mark_key_failure, _tag, reset_client_ip, set_client_ip
@@ -310,6 +311,9 @@ class ResponsesWSBridge:
         self.pool_access = False
         # 目标上游无号池且下游用的是代理凭据时为 True，转发前剥掉该凭据
         self.strip_proxy_credential = False
+        # Responses 客户端 + 只有 messages 分组时启用的协议翻译
+        self.protocol_target = ""
+        self.custom_tools = ()
 
     async def run(self):
         try:
@@ -474,6 +478,29 @@ class ResponsesWSBridge:
         outbound_headers = self._build_outbound_headers(model_name)
         url = build_proxy_url(self.upstream, self.remaining)
         request_pool = self._pick_pool(model_name, endpoint_family, model_scope)
+        self.protocol_target = ""
+        self.custom_tools = ()
+        if (self.pool_access and endpoint_family == "responses"
+                and request_pool is None and model_name):
+            # Claude 分组只有 messages 协议：与 HTTP 路径一致地做协议翻译。
+            converted = protocol.convert_request(body)
+            converted_url = protocol.messages_url(url) if converted else ""
+            if converted is not None and converted_url:
+                converted_pool = self.base_pool.for_request(
+                    model_name, self.remaining, "messages", model_scope,
+                )
+                if converted_pool is not None:
+                    body, info = converted
+                    request_pool = converted_pool
+                    url = converted_url
+                    self.protocol_target = "messages"
+                    self.custom_tools = info.get("custom_tools", ())
+                    if not any(name.lower() == "anthropic-version"
+                               for name in outbound_headers):
+                        outbound_headers = {
+                            **outbound_headers,
+                            "anthropic-version": protocol.ANTHROPIC_VERSION,
+                        }
         if self.pool_access and request_pool is None:
             await self._safe_close_error(
                 403, "key_pool_no_match",
@@ -677,7 +704,8 @@ class ResponsesWSBridge:
         headers = outbound_request_headers(self.ws.headers, self.remaining, model_name, full_path=self.path)
         if self.strip_proxy_credential:
             # 代理凭据不是上游凭据，透传模式下不能发给上游
-            for name in ("authorization", (settings.key_auth_header or "authorization")):
+            for name in ("authorization", (settings.key_auth_header or "authorization"),
+                         "x-api-key"):
                 headers.pop(name, None)
         for name in SKIP_UPSTREAM_WS_HEADERS:
             headers.pop(name, None)
@@ -710,13 +738,29 @@ class ResponsesWSBridge:
         self._terminal = ""
         self._terminal_error_status = None
         self._collected = []
+        translator = (
+            protocol.new_stream_translator(model_name, self.custom_tools)
+            if self.protocol_target == "messages" else None
+        )
 
         async def producer():
+            async def emit(chunk):
+                parser.feed(chunk)
+                for payload, raw in parser.events():
+                    await queue.put(("event", payload, raw))
+
             try:
-                async for chunk in response.aiter_bytes():
-                    parser.feed(chunk)
-                    for payload, raw in parser.events():
-                        await queue.put(("event", payload, raw))
+                if translator is None:
+                    async for chunk in response.aiter_bytes():
+                        await emit(chunk)
+                else:
+                    async for chunk in response.aiter_bytes():
+                        translated = translator.feed(chunk)
+                        if translated:
+                            await emit(translated)
+                    tail = translator.finish()
+                    if tail:
+                        await emit(tail)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

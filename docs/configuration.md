@@ -26,7 +26,7 @@
 | `ADMIN_LOGIN_LOCKOUT_SECONDS` | `300` | 登录锁定持续时间（秒）；重复锁定逐次翻倍，上限 8 倍 |
 | `SETTINGS_PAGE_ENABLED` | `false` | 是否启用配置中心页面（/settings）；关闭时页面与导航入口不展示 |
 | `API_DOCS_ENABLED` | `false` | 是否公开 FastAPI 的 `/docs`、`/redoc` 和 `/openapi.json`；关闭时这些路径直接返回 `404`，不会转发上游 |
-| `PROXY_API_KEY` | 空 | 下游使用号池的凭据；未携带或不匹配时仅作普通透传 |
+| `PROXY_API_KEY` | 空 | 下游使用号池的凭据，支持 `Authorization: Bearer` 与 `x-api-key` 两种携带方式；未携带或不匹配时仅作普通透传 |
 | `IP_BLACKLIST` | 空 | 拒绝访问的客户端 IP 或 CIDR，多个值用逗号分隔；同时覆盖 HTTP 和 WebSocket |
 | `TRUSTED_PROXY_IPS` | `127.0.0.0/8,::1,172.16.0.0/12` | 可信反向代理的直连 IP 或 CIDR；默认覆盖本机及 Docker 172.x 网络 |
 | `IP_AUTO_BAN_THRESHOLD` | `20` | 滑动窗口内访问不同路径达到该数量时动态封禁；`0` = 关闭 |

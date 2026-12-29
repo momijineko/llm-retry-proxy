@@ -1339,7 +1339,9 @@ def build_key_pools():
 
 
 KEY_POOLS = build_key_pools()
-_AUTH_STRIP_HEADERS = {"authorization", settings.key_auth_header}
+# 注入上游 Key 前要剔除的下游凭据头：既不能用下游凭据覆盖上游 Key，也不能
+# 把代理凭据（可能是 x-api-key）原样泄漏给上游。
+_AUTH_STRIP_HEADERS = {"authorization", settings.key_auth_header, "x-api-key"}
 
 
 def clone_key_pool(pool: KeyPool) -> KeyPool:

@@ -47,7 +47,7 @@ KEY_AUTH_SCHEME=           # 留空直接发送裸 Key
 
 ## 降级、熔断与粘性
 
-- **鉴权分流**：配置 `PROXY_API_KEY` 后，仅携带该 Bearer Key 的请求走号池（代理会剥离后注入上游 Key）；未携带或不匹配的请求保持原样透传；目标上游无号池时返回 503。
+- **鉴权分流**：配置 `PROXY_API_KEY` 后，携带该 Key 的请求走号池（`Authorization: Bearer` 或 Anthropic 客户端常用的 `x-api-key`，代理会剥离后注入上游 Key）；未携带或不匹配的请求保持原样透传；目标上游无号池时返回 503。
 - **串行降级**：号池固定串行调度（不受 `HEDGE_MODE` 影响），失败后按同倍率或更高倍率立即切换下一个 Key，不回头扫更低倍率；全部候选冷却时才进入退避等待。
 - **分状态指数熔断**：默认 5xx 冷却 30s、429 冷却 60s、401/403 冷却 30 分钟；主机连接失败不熔断单 Key。同类错误连续发生时冷却翻倍（上限 `KEY_COOLDOWN_MAX`，默认 1 小时），任意成功响应清零；429 带 `Retry-After` 时取更大值（受 `RETRY_AFTER_MAX` 封顶）。
 - **先策略、后粘性**（`KEY_STICKY` 默认 120s，`0` 禁用）：先由调度策略选出候选集，再在候选集内复用粘性 Key。全部 Key 熔断时等待最早到期 Key（超时 `KEY_POOL_WAIT_TIMEOUT` 默认 120s 返回 503）。
@@ -93,6 +93,7 @@ KEY_AUTH_SCHEME=           # 留空直接发送裸 Key
 - **兼顾三者**：倍率决定成本层，TTFT 滞回（`KEY_TTFT_HYSTERESIS`）控制升级，同成本带（`KEY_CACHE_TIER_TOLERANCE`）内优选缓存达标分组，并按 `KEY_TTFT_RETEST_INTERVAL` 借单个请求复测低倍率组。
 - **Codex 会话粘性与无缓存熔断**：可按 `thread_id` / `session_id` / `prompt_cache_key` 保持会话分组；连续 `KEY_CACHE_MISS_THRESHOLD`（默认 3）次长输入（≥ 1024 token）无缓存时熔断该分组 1 小时。
 - **自动能力硬约束**：根据 `platform`、生图权限与 `/v1/models` 生成端点族和模型约束（手工 `models`/`paths` 只能进一步收窄）；真实请求返回明确模型拒绝错误时自动记录并切组，无兼容路由时返回 403 `key_pool_no_compatible_route`。
+- **Responses → Messages 协议兼容**：只有 `messages` 端点族的 Claude 分组会在客户端请求 `/v1/responses` 时自动做协议翻译（HTTP 与 WebSocket 桥接两条路径一致）（改写请求体与转发地址、把上游 JSON/SSE 翻译回 Responses 形状），仍按原有倍率/TTFT 策略选路；`previous_response_id`、`text.format` 结构化输出和 Responses 内置工具（`web_search` 等）无法翻译，这类请求保持 403。自定义（freeform）工具会临时展开成单 `input` 字符串参数的函数，响应方向还原成 `custom_tool_call`。
 
 ### 写操作限流、外部数据源与可用性检测
 

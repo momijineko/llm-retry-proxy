@@ -19,6 +19,7 @@ from .routes import (ROUTES, build_proxy_url, is_excluded_path, is_proxy_api_pat
 from .key_pool import KEY_POOLS
 from .model_capabilities import (classify_endpoint_family, is_image_model_name,
                                  is_model_rejection_response)
+from . import protocol
 from .retry import (
     _mark_key_failure,
     _tag,
@@ -325,6 +326,22 @@ def _is_streaming_json(body):
         return json.loads(body).get("stream") is True
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+async def _single_chunk(payload):
+    if payload:
+        yield payload
+
+
+async def _translate_messages_stream(chunks, translator):
+    """把 Messages SSE 字节流逐块翻译成 Responses SSE 字节流。"""
+    async for chunk in chunks:
+        translated = translator.feed(chunk)
+        if translated:
+            yield translated
+    tail = translator.finish()
+    if tail:
+        yield tail
 
 
 def _maybe_inject_stream_usage(body, endpoint_family):
@@ -886,6 +903,30 @@ def create_handlers(service, store, pool_sync=None):
         request_pool = base_pool.for_request(
             model_name, remaining, endpoint_family, model_scope,
         ) if pool_access and not model_list_request else base_pool if model_list_request else None
+        # Claude 模型只出现在 anthropic（messages）分组里。客户端用 Responses
+        # 协议请求时，先看有没有原生 responses 分组；没有再按 messages 分组
+        # 选路并做协议翻译，避免直接 403。
+        protocol_target = ""
+        protocol_info = {}
+        if (pool_access and endpoint_family == "responses" and request_pool is None
+                and not model_list_request and model_name):
+            converted = protocol.convert_request(body)
+            converted_url = protocol.messages_url(url) if converted else ""
+            if converted is not None and converted_url:
+                converted_pool = base_pool.for_request(
+                    model_name, remaining, "messages", model_scope,
+                )
+                if converted_pool is not None:
+                    body, protocol_info = converted
+                    request_pool = converted_pool
+                    url = converted_url
+                    protocol_target = "messages"
+                    if not any(name.lower() == "anthropic-version"
+                               for name in outbound_headers):
+                        outbound_headers = {
+                            **outbound_headers,
+                            "anthropic-version": protocol.ANTHROPIC_VERSION,
+                        }
         if pool_access and request_pool is None and not model_list_request:
             error_type = (
                 "key_pool_no_compatible_route" if capability_routing else "key_pool_no_match"
@@ -989,6 +1030,27 @@ def create_handlers(service, store, pool_sync=None):
             endpoint_family == "responses" and _is_streaming_json(body)
             and response.status_code < 400
         )
+        conversion = protocol_target == "messages"
+        converted_payload = None
+        if conversion:
+            # 上游只有 Messages 协议：错误体与 JSON 响应整体翻译，SSE 在
+            # body_gen 里逐帧翻译。
+            upstream_sse = "event-stream" in response.headers.get(
+                "content-type", "",
+            ).lower()
+            if response.status_code >= 400 or not upstream_sse:
+                try:
+                    raw_body = await response.aread()
+                except (httpx.HTTPError, httpx.TransportError):
+                    raw_body = None
+                if raw_body is not None:
+                    converted_payload = (
+                        protocol.convert_error_body(raw_body)
+                        if response.status_code >= 400
+                        else protocol.convert_response(raw_body, model_name)
+                    )
+                    headers["content-type"] = "application/json"
+                    headers["content-length"] = str(len(converted_payload))
         if (pool_sync is not None and request_pool is not None and entry is not None
                 and entry.group_id and model_name and 400 <= response.status_code < 500):
             try:
@@ -1003,7 +1065,10 @@ def create_handlers(service, store, pool_sync=None):
                         )
                 await response.aclose()
                 await write_log(response.status_code, False)
-                return Response(error_body, status_code=response.status_code, headers=headers)
+                return Response(
+                    protocol.convert_error_body(error_body) if conversion else error_body,
+                    status_code=response.status_code, headers=headers,
+                )
         # 流式响应禁用反向代理缓冲，否则 nginx/群晖反代会攒批 flush 导致远程访问"一顿一顿"
         if ("event-stream" in response.headers.get("content-type", "").lower()
                 or response.headers.get("content-length") is None):
@@ -1019,8 +1084,19 @@ def create_handlers(service, store, pool_sync=None):
             stream_override = ""
             cache_body = bytearray() if endpoint_family == "responses" and not responses_stream else None
             log_written = False
+            if converted_payload is not None:
+                chunks = _single_chunk(converted_payload)
+            elif conversion:
+                chunks = _translate_messages_stream(
+                    response.aiter_bytes(),
+                    protocol.new_stream_translator(
+                        model_name, protocol_info.get("custom_tools", ()),
+                    ),
+                )
+            else:
+                chunks = response.aiter_bytes()
             try:
-                async for chunk in response.aiter_bytes():
+                async for chunk in chunks:
                     if responses_stream and chunk:
                         # 解析的同时把帧转发出去：重复的 output_item.added/done
                         # 会被丢掉，避免客户端把同一次调用当成两个工具输入起点。

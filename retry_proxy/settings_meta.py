@@ -104,7 +104,7 @@ CONFIG_ITEMS: list[ConfigItem] = [
                apply=RESTART, description="兼容旧配置：ADMIN_PASSWORD 留空时回退读取",
                name="兼容旧管理令牌"),
     ConfigItem("PROXY_API_KEY", "str", "", group="服务与访问控制", secret=True,
-               apply=HOT, description="下游使用号池的凭据；不匹配时仅作普通透传",
+               apply=HOT, description="下游使用号池的凭据，支持 Authorization: Bearer 与 x-api-key；不匹配时仅作普通透传",
                name="下游号池凭据"),
     ConfigItem("IP_BLACKLIST", "csv", "", group="服务与访问控制",
                apply=RESTART, description="拒绝访问的客户端 IP 或 CIDR，逗号分隔；同时覆盖 HTTP 与 WebSocket",

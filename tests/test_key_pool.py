@@ -1613,6 +1613,16 @@ class RequestClassificationTests(unittest.TestCase):
         self.assertNotIn("authorization", {key.lower() for key in headers})
         self.assertEqual(headers["x-api-key"], "secret")
 
+    def test_pool_key_injection_drops_the_client_api_key_header(self):
+        headers = headers_with_key(
+            {"authorization": "Bearer client", "x-api-key": "proxy-credential"},
+            "pool-key", "authorization", "Bearer",
+        )
+
+        self.assertEqual(headers["authorization"], "Bearer pool-key")
+        # 代理凭据不是上游凭据，注入号池 Key 时不能把它一起发给上游
+        self.assertNotIn("x-api-key", {key.lower() for key in headers})
+
 
 class KeyPoolCooldownWaitTests(unittest.IsolatedAsyncioTestCase):
     def test_pool_requests_always_use_serial_hedge_mode(self):

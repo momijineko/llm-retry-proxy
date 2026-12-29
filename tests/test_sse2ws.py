@@ -1,6 +1,11 @@
+import json
+import time
 import unittest
 from types import SimpleNamespace
 
+import httpx
+
+from retry_proxy.key_pool import KeyPool
 from retry_proxy.sse2ws import (
     ResponsesWSBridge,
     _SSEParser,
@@ -324,6 +329,95 @@ class HelperTests(unittest.TestCase):
                 "arguments": "{}"}
         output = {"type": "function_call_output", "call_id": "c1", "output": "ok"}
         self.assertEqual(_dedup_context([call, output]), [call, output])
+
+
+def _claude_sse(tool_name=None):
+    events = [
+        ("message_start", {"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-5-5", "content": [],
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        }}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+                                 "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                 "delta": {"type": "text_delta", "text": "hi"}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    ]
+    if tool_name:
+        events.extend([
+            ("content_block_start", {"type": "content_block_start", "index": 1,
+                                     "content_block": {"type": "tool_use",
+                                                       "id": "toolu_1",
+                                                       "name": tool_name,
+                                                       "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                     "delta": {"type": "input_json_delta",
+                                               "partial_json": '{"command": "ls"}'}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        ])
+    events.extend([
+        ("message_delta", {"type": "message_delta",
+                           "delta": {"stop_reason": "tool_use" if tool_name else "end_turn"},
+                           "usage": {"output_tokens": 4}}),
+        ("message_stop", {"type": "message_stop"}),
+    ])
+    return b"".join(
+        b"event: " + kind.encode() + b"\ndata: " + json.dumps(payload).encode() + b"\n\n"
+        for kind, payload in events
+    )
+
+
+class ProtocolConversionBridgeTests(unittest.IsolatedAsyncioTestCase):
+    def _bridge(self, sent):
+        async def send_text(text):
+            sent.append(text)
+        ws = SimpleNamespace(
+            headers={}, scope={"path": "/v1/responses", "query_string": b""},
+            client=("127.0.0.1", 1), send_text=send_text,
+        )
+        bridge = ResponsesWSBridge(ws, "v1/responses", None, None)
+        bridge.protocol_target = "messages"
+        return bridge
+
+    async def _consume(self, bridge, content):
+        response = httpx.Response(
+            200, content=content,
+            headers={"content-type": "text/event-stream"},
+            request=httpx.Request("POST", "https://upstream.test/v1/messages"),
+        )
+        pool = KeyPool([("pool-key", "pool-key")])
+        result = SimpleNamespace(response=response, key_entry=pool.entries[0],
+                                 key_attempts=[], total_sent=1)
+        return await bridge._consume_stream(
+            result, pool, time.time(), "claude-sonnet-5-5", "",
+        )
+
+    async def test_messages_stream_is_translated_for_websocket_clients(self):
+        sent = []
+        bridge = self._bridge(sent)
+        outcome = await self._consume(bridge, _claude_sse())
+        kinds = [json.loads(text)["type"] for text in sent]
+
+        self.assertEqual(kinds[0], "response.created")
+        self.assertIn("response.output_text.delta", kinds)
+        self.assertEqual(kinds[-1], "response.completed")
+        self.assertTrue(outcome["succeeded"])
+        self.assertEqual(bridge._collected, [])
+
+    async def test_translated_tool_call_is_collected_for_replay(self):
+        sent = []
+        bridge = self._bridge(sent)
+        outcome = await self._consume(bridge, _claude_sse("shell"))
+        kinds = [json.loads(text)["type"] for text in sent]
+
+        self.assertIn("response.function_call_arguments.done", kinds)
+        self.assertTrue(outcome["succeeded"])
+        # output_item.done 与 completed.output 各带一份，重放前按 call_id 去重
+        collected = _dedup_context(bridge._collected)
+        self.assertEqual([item["type"] for item in collected], ["function_call"])
+        self.assertEqual(collected[0]["call_id"], "toolu_1")
+        self.assertEqual(collected[0]["arguments"], '{"command": "ls"}')
 
 
 if __name__ == "__main__":

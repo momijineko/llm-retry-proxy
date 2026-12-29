@@ -130,6 +130,19 @@ class ProxyPoolAuthTests(unittest.TestCase):
             self.assertFalse(can_use_key_pool({}))
             self.assertFalse(can_use_key_pool({"authorization": "Bearer wrong"}))
 
+    def test_matching_api_key_header_allows_pool_access(self):
+        # Anthropic 原生客户端把凭据放在 x-api-key，不能因此被当成透传
+        with patch("retry_proxy.config.settings", SimpleNamespace(proxy_api_key="pool-secret")):
+            self.assertTrue(can_use_key_pool({"x-api-key": "pool-secret"}))
+            self.assertTrue(can_use_key_pool({
+                "authorization": "Bearer other", "x-api-key": "pool-secret",
+            }))
+
+    def test_wrong_api_key_header_falls_back_to_plain_proxy(self):
+        with patch("retry_proxy.config.settings", SimpleNamespace(proxy_api_key="pool-secret")):
+            self.assertFalse(can_use_key_pool({"x-api-key": "wrong"}))
+            self.assertFalse(can_use_key_pool({"x-api-key": ""}))
+
 
 class ProxyPoolRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_responses_stream_records_cache_usage(self):
@@ -484,6 +497,55 @@ class ProxyPoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn(b"key_pool_unavailable", response.body)
         service.request.assert_not_awaited()
+
+    async def test_api_key_header_credential_selects_the_key_pool(self):
+        config = SimpleNamespace(
+            proxy_api_key="pool-secret", dlp_mode="off", dlp_max_body_bytes=1024,
+            image_upstream_user_agent="", image_upstream_originator="",
+        )
+        pool = KeyPool([("pool-key", "pool-key")])
+        entry = pool.entries[0]
+        upstream_response = httpx.Response(
+            200, json={"id": "msg_1", "type": "message", "content": []},
+            request=httpx.Request("POST", "https://upstream.test/v1/messages"),
+        )
+        result = SimpleNamespace(
+            response=upstream_response, winner_attempt=1, total_sent=1,
+            last_status=200, retry_codes=[], first_ok=True,
+            key_id=entry.key_id, key_attempts=[], started_at=time.time(),
+            key_entry=entry, response_started_mono=time.monotonic(),
+        )
+        service = SimpleNamespace(
+            request=Mock(), hedge_mode_for=lambda request_pool: "off",
+        )
+        store = SimpleNamespace(write=AsyncMock())
+        proxy = create_handlers(service, store)[-1]
+        request = Request({
+            "type": "http", "method": "POST", "path": "/aihub/v1/messages",
+            "headers": [(b"x-api-key", b"pool-secret"),
+                        (b"content-type", b"application/json")],
+            "query_string": b"", "server": ("test", 80), "client": ("127.0.0.1", 1),
+        }, receive=AsyncMock(return_value={
+            "type": "http.request",
+            "body": b'{"model":"claude-sonnet-5-5","max_tokens":1}',
+            "more_body": False,
+        }))
+
+        with patch("retry_proxy.api.settings", config), \
+                patch("retry_proxy.config.settings", config), \
+                patch("retry_proxy.api.KEY_POOLS", {"https://upstream.test": pool}), \
+                patch("retry_proxy.api.match_route",
+                      return_value=("https://upstream.test", "test", "v1/messages")), \
+                patch("retry_proxy.api._run_until_disconnect",
+                      AsyncMock(return_value=result)):
+            response = await proxy("aihub/v1/messages", request)
+            body = b"".join([chunk async for chunk in response.body_iterator])
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"msg_1", body)
+        request_pool = service.request.call_args.args[7]
+        self.assertIsNotNone(request_pool)
+        self.assertEqual([item.key for item in request_pool.entries], ["pool-key"])
 
     async def test_incompatible_synced_pool_is_rejected_without_upstream_request(self):
         config = SimpleNamespace(
