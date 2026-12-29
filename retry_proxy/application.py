@@ -233,6 +233,9 @@ app.add_middleware(
     auto_ban_duration=settings.ip_auto_ban_duration,
     auto_ban_exempt=settings.ip_auto_ban_exempt,
     state_file=settings.ip_ban_state_file,
+    # 路由前缀会随号池同步动态增减，用回调每次读取，避免启动后新增的前缀
+    # 被当成扫描路径（下文 _counted_path 依赖它识别代理 API 空间）。
+    route_prefixes=lambda: [route[0] for route in ROUTES if route[0]],
 )
 service = RetryProxy(client=None, pools=KEY_POOLS, log_store=store)
 health, stats_page, stats_api, logs_page, logs_history, logs_stream, requests_page, requests_api, admin_asset, proxy = create_handlers(

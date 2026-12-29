@@ -298,23 +298,45 @@ class IPBlocklistMiddlewareTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/.env", "/wp-admin/x.php", "/scan/1"):
             self.assertEqual(IPBlocklistMiddleware._counted_path(path), path.strip("/"))
         # 监控类端点去掉路由前缀与 api/vN 段，前缀数量不再放大计数
-        for path in ("/aihub/api/status", "/ocg/api/status", "/any/api/status"):
-            self.assertEqual(IPBlocklistMiddleware._counted_path(path), "status", path)
-        self.assertEqual(IPBlocklistMiddleware._counted_path("/api/status"), "status")
-        for path in ("/aihub/api/log/token", "/od/api/log/token"):
-            self.assertEqual(IPBlocklistMiddleware._counted_path(path), "log/token", path)
-        for path in ("/aihub/v1/usage", "/ocg/v1/usage", "/agent/v1/usage"):
-            self.assertEqual(IPBlocklistMiddleware._counted_path(path), "usage", path)
+        for path in ("/aihub/api/status", "/ocg/api/status", "/any/api/status",
+                     "/api/status", "/od/api/log/token", "/aihub/v1/usage",
+                     "/od/api/usage/token/", "/api/usage/token/"):
+            self.assertEqual(
+                IPBlocklistMiddleware._counted_path(path),
+                IPBlocklistMiddleware._PROBE_COUNT_KEY, path,
+            )
+        # 顶层版本段会先被剥离，尾段是已知端点时仍按端点计数
         self.assertEqual(IPBlocklistMiddleware._counted_path("/v1/usage"), "usage")
-        self.assertEqual(
-            IPBlocklistMiddleware._counted_path("/od/api/usage/token/"), "usage/token",
-        )
-        self.assertEqual(
-            IPBlocklistMiddleware._counted_path("/api/usage/token/"), "usage/token",
-        )
         # 正常页面与静态资源完全不计数
         for path in ("/health", "/stats", "/key-pools", "/admin/assets/admin_ui.js"):
             self.assertIsNone(IPBlocklistMiddleware._counted_path(path), path)
+
+    def test_unknown_api_tail_is_collapsed_not_counted_per_path(self):
+        # 客户端探测/拼错端点时（如 /od/v1/xxx），不同尾段曾各算一个计数键，
+        # 10s 内凑够 20 个就把正常客户端误封一小时。带路由前缀或 vN/api 段
+        # 的未知尾段现在统一归一为一个键，但已知端点仍各自计数。
+        prefixes = ["/od", "/aihub", "/ocg"]
+        for suffix in ("v1/engines", "v1/responses2", "v2/completions2", "api/unknown"):
+            for prefix in prefixes:
+                self.assertEqual(
+                    IPBlocklistMiddleware._counted_path(f"{prefix}/{suffix}", prefixes),
+                    IPBlocklistMiddleware._PROBE_COUNT_KEY, f"{prefix}/{suffix}",
+                )
+        # 多段路由前缀也要识别
+        self.assertEqual(
+            IPBlocklistMiddleware._counted_path("/team/od/v1/whatever", ["/team/od"]),
+            IPBlocklistMiddleware._PROBE_COUNT_KEY,
+        )
+        # 已知端点不受归一影响
+        self.assertEqual(
+            IPBlocklistMiddleware._counted_path("/od/v1/models", prefixes), "models",
+        )
+        # 没有路由前缀、也不像 API 的根路径探测仍然逐个累计
+        for path in ("/.env", "/wp-admin/x.php", "/scan/1"):
+            self.assertNotEqual(
+                IPBlocklistMiddleware._counted_path(path, prefixes),
+                IPBlocklistMiddleware._PROBE_COUNT_KEY, path,
+            )
 
     async def test_client_monitor_probe_across_upstreams_is_not_banned(self):
         # 号池客户端（如 CodexPlusPlus）会按前缀逐个探测监控端点，
@@ -365,6 +387,52 @@ class IPBlocklistMiddlewareTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(calls, len(prefixes) * 2)
+
+    async def test_endpoint_probing_under_route_prefix_is_not_banned(self):
+        # 2026-12-27 实例：客户端在 /od/v1/ 下探测了 20 个不同路径，10s 内
+        # 被误判为 URL 扫描并封禁 3600s。路由前缀下的探测不应再触发封禁。
+        calls = 0
+
+        async def application(scope, receive, send):
+            nonlocal calls
+            calls += 1
+
+        middleware = IPBlocklistMiddleware(
+            application, auto_ban_threshold=20, auto_ban_window=10,
+            auto_ban_duration=3600,
+            route_prefixes=lambda: ["/od", "/aihub", "/ocg"],
+        )
+
+        for index in range(30):
+            await middleware(
+                _scope("203.0.113.24", path=f"/od/v1/probe{index}"), None, None,
+            )
+
+        self.assertEqual(calls, 30)
+        self.assertEqual(middleware.active_bans(), {})
+
+    async def test_route_prefixes_callable_is_resolved_at_request_time(self):
+        calls = 0
+        prefixes = ["/od"]
+
+        async def application(scope, receive, send):
+            nonlocal calls
+            calls += 1
+
+        middleware = IPBlocklistMiddleware(
+            application, auto_ban_threshold=3, auto_ban_window=10,
+            route_prefixes=lambda: prefixes,
+        )
+
+        # 号池同步新建前缀后，其下的探测同样不应计入扫描计数
+        prefixes.append("/nim")
+        for index in range(5):
+            await middleware(
+                _scope("203.0.113.25", path=f"/nim/v1/probe{index}"), None, None,
+            )
+
+        self.assertEqual(calls, 5)
+        self.assertEqual(middleware.active_bans(), {})
 
     async def test_scanner_paths_still_trigger_dynamic_ban(self):
         calls = 0

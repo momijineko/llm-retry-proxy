@@ -110,7 +110,7 @@ CONFIG_ITEMS: list[ConfigItem] = [
                apply=RESTART, description="拒绝访问的客户端 IP 或 CIDR，逗号分隔；同时覆盖 HTTP 与 WebSocket",
                name="IP 黑名单"),
     ConfigItem("IP_AUTO_BAN_THRESHOLD", "int", "20", group="服务与访问控制",
-               apply=RESTART, min=0, description="窗口内访问不同路径达到该数量时动态封禁；0=关闭",
+               apply=RESTART, min=0, description="窗口内访问不同路径达到该数量时动态封禁；路由前缀后的探测路径合并计数，0=关闭",
                name="动态封禁阈值"),
     ConfigItem("IP_AUTO_BAN_WINDOW", "float", "10", group="服务与访问控制",
                apply=RESTART, unit="秒", min=0, description="动态封禁检测窗口（秒）", name="封禁检测窗口"),

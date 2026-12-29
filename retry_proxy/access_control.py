@@ -89,6 +89,12 @@ class IPBlocklistMiddleware:
     号池客户端还会对每个上游前缀各探测一遍监控端点（``/agent/api/status``、
     ``/aihub/api/status`` …），这类路径按版本段/``api`` 段归一，避免前缀数
     放大计数。
+
+    进一步地，凡是落在已知路由前缀下（或带 ``vN``/``api`` 段）的“API 形态”
+    未知尾段，一律归一为一个计数键 ``api-probe``：客户端探测端点、拼错版本号
+    都会短时间内打出几十个不同路径（例如 ``/od/v1/xxx``），逐个计数的旧实现
+    会把正常客户端误判成 URL 扫描。根路径下的扫描特征（``/.env``、
+    ``/wp-admin/x.php`` …）不属于任何路由前缀，仍然逐个累计。
     """
     _MAX_TRACKED_CLIENTS = 10000
     _MAX_PERSISTED_BANS = 100000
@@ -96,7 +102,7 @@ class IPBlocklistMiddleware:
     def __init__(self, app, blacklist=(), trusted_proxies=(),
                  auto_ban_threshold=0, auto_ban_window=10,
                  auto_ban_duration=0, auto_ban_exempt=(),
-                 state_file="", clock=None):
+                 state_file="", clock=None, route_prefixes=()):
         self.app = app
         self.blacklist = tuple(blacklist)
         self.trusted_proxies = tuple(trusted_proxies)
@@ -105,6 +111,7 @@ class IPBlocklistMiddleware:
         self.auto_ban_duration = float(auto_ban_duration)
         self.auto_ban_exempt = tuple(auto_ban_exempt)
         self.state_file = state_file
+        self._route_prefixes_source = route_prefixes
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._activity = OrderedDict()
@@ -139,14 +146,19 @@ class IPBlocklistMiddleware:
     _VERSION_PREFIX = re.compile(r"^v\d+(?:beta\d*|alpha\d*)?/")
     # 路径中标记“逻辑 API 起点”的段：其前的段都是路由前缀。
     _API_SEGMENT = re.compile(r"^(?:v\d+(?:beta\d*|alpha\d*)?|api)$")
+    # 路由前缀/版本段之后出现的未知尾段：客户端探测端点或拼错路径时，同一
+    # 客户端会在一两秒内打出几十个不同路径；逐条计数会误判成 URL 扫描。
+    _PROBE_COUNT_KEY = "api-probe"
 
     @classmethod
-    def _counted_path(cls, path):
+    def _counted_path(cls, path, route_prefixes=()):
         """把一次访问归一化成扫描计数的键；``None`` 表示不计入。
 
         只看路径尾段的 API 端点名，因此 ``/aihub/v1/models`` 与
-        ``/ocg/v1/models`` 归一为同一个键；未知路径（如 ``/.env``、
-        ``/wp-admin/x.php``）保持完整路径，仍然逐个累计。
+        ``/ocg/v1/models`` 归一为同一个键；而落在路由前缀（或 ``vN``/``api``
+        段）之后的其它未知尾段统一归一为 ``api-probe``——它们都是客户端在
+        探测代理 API，不是 URL 扫描。根路径下的扫描特征（如 ``/.env``、
+        ``/wp-admin/x.php``）不属于任何路由前缀，仍然逐个累计。
         """
         normalized = (path or "").strip("/").lower()
         if normalized in cls._IGNORED_PATHS:
@@ -155,23 +167,14 @@ class IPBlocklistMiddleware:
             return None
         stripped = cls._VERSION_PREFIX.sub("", normalized)
         segments = [segment for segment in stripped.split("/") if segment]
-        # 无路由前缀的 ``/v1/usage``、``/api/status`` 也要归一，否则与
-        # ``/<前缀>/v1/usage`` 落到不同计数键。
-        head_index = 0
-        if len(segments) > 1 and cls._API_SEGMENT.match(segments[0]):
-            head_index = 1
-        stripped = "/".join(segments[head_index:])
         for endpoint in cls._SHARED_ENDPOINTS:
             if stripped == endpoint or stripped.endswith("/" + endpoint):
                 return endpoint
-        head = stripped.split("/", 1)[0]
+        head = segments[0] if segments else ""
         if head in cls._SHARED_ENDPOINTS:
             return head
-        # 监控类端点（``/v1/usage``、``/api/status``、``/api/log/token``）在路由
-        # 前缀后带版本段或 ``api`` 段；保留前缀会按前缀数量放大计数。
-        for index, segment in enumerate(segments[head_index + 1:], head_index + 1):
-            if cls._API_SEGMENT.match(segment):
-                return "/".join(segments[index + 1:]) or segment
+        if cls._api_shaped(segments, route_prefixes):
+            return cls._PROBE_COUNT_KEY
         return stripped
 
     def _load_bans(self):
@@ -243,8 +246,40 @@ class IPBlocklistMiddleware:
         self._save_bans_locked()
         return False
 
+    def _route_prefixes(self):
+        """当前生效的路由前缀（随号池同步动态变化，每次读取）。"""
+        source = self._route_prefixes_source
+        if callable(source):
+            try:
+                source = source()
+            except Exception:
+                return ()
+        return tuple(source or ())
+
+    @staticmethod
+    def _prefix_segments(route_prefixes):
+        normalized = set()
+        for prefix in route_prefixes or ():
+            segments = tuple(
+                segment for segment in str(prefix or "").strip("/").lower().split("/")
+                if segment
+            )
+            if segments:
+                normalized.add(segments)
+        return tuple(sorted(normalized, key=len, reverse=True))
+
+    @classmethod
+    def _api_shaped(cls, segments, route_prefixes):
+        """路径是否落在代理 API 空间（路由前缀之后或带 vN/api 段）。"""
+        for prefix in cls._prefix_segments(route_prefixes):
+            if tuple(segments[:len(prefix)]) == prefix:
+                return True
+        if len(segments) > 1 and cls._API_SEGMENT.match(segments[0]):
+            return True
+        return any(cls._API_SEGMENT.match(segment) for segment in segments[1:])
+
     def _observe_path_locked(self, client_ip, path, now):
-        counted = self._counted_path(path)
+        counted = self._counted_path(path, self._route_prefixes())
         if counted is None:
             # 正常页面/静态资源不计入扫描计数；API 路径已归一为同一计数键。
             return False
@@ -267,6 +302,11 @@ class IPBlocklistMiddleware:
             return False
 
         self._activity.pop(client_ip, None)
+        # 计数键不含原始路径（避免日志注入），但要能在排查误伤时看出是哪些
+        # 键凑够了阈值，所以仅在 DEBUG 下输出。
+        logger.debug(
+            f"[{client_ip}] 动态封禁计数键: {', '.join(sorted(paths))}"
+        )
         self._bans[client_ip] = (
             0 if self.auto_ban_duration == 0 else now + self.auto_ban_duration
         )
