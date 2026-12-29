@@ -17,7 +17,12 @@ access token 调用它，401 时刷新一次令牌后重试。本适配器在 Su
    text 失败只排除文本端点、image 失败只排除生图，其余能力继续可用。
 3. **按模型降智屏蔽**：``model_cards[].health`` 给出分组内单个模型的健康度，
    failed 的模型会写入 ``rejected_models``，只避开该模型而非整组。
-4. **有效成本**：``effective_multiplier`` 是把缓存命中折进后的真实倍率
+4. **专用图片分组**：``supplier_image`` 或模型卡片全为图片模型的分组不参与
+   ``passed``/``detection_failed`` 检测判定（图片分组按张计价、基本没有文本模型
+   降智问题），只要求大厅可见且未标记降级。图片分组只开放 ``images`` 端点、
+   在配额分配中作为独立的 ``image`` 平台参与保底与改绑，运行时按图片单价
+   （``image_price_1k``，缺失时用倍率）最低优先选路。
+5. **有效成本**：``effective_multiplier`` 是把缓存命中折进后的真实倍率
    （实测公式 ``rate × (1-0.9·CH)/(1-0.9·参考CH)``），作为分组排序依据，
    使“最低成本优先”不再被名义倍率误导。
 
@@ -31,6 +36,7 @@ import time
 import uuid
 
 from ..config import logger, settings
+from ..model_capabilities import is_image_model_name
 from .base import (PoolSyncError, WriteThrottle, is_rate_limited,
                    request_with_retry, write_delay)
 from .sub2api import Sub2APIAdapter, _models_allowed_by_limits, _number_text, _unwrap
@@ -101,6 +107,8 @@ REBIND_UNHEALTHY_FAILURES = 3
 REBIND_UNHEALTHY_COOLDOWN = 1800.0
 # 超过单账号 Key 上限时，每个有通过分组的平台至少保底保留的 Key 数量。
 PLATFORM_QUOTA_FLOOR = 5
+# 图片分组在配额/改绑中使用的独立逻辑平台名，避免与 openai 文本分组互相挤占。
+IMAGE_GROUP_PLATFORM = "image"
 _KEY_LIMIT_ERROR_HINTS = (
     "limit", "maximum", "exceeded", "max keys", "上限", "最多", "超过",
 )
@@ -143,9 +151,25 @@ def _multiplier(value):
 
 
 def _auto_create_rank(entry):
-    """自动建 Key 的排序权重：有效倍率越低越先建，缺失时排到最后。"""
-    value = _multiplier((entry or {}).get("effective_multiplier"))
+    """自动建 Key 的排序权重：有效倍率（图片分组为单价）越低越先建。"""
+    entry = entry or {}
+    value = None
+    if entry.get("image_only"):
+        value = _multiplier(entry.get("image_price"))
+    if value is None:
+        value = _multiplier(entry.get("effective_multiplier"))
     return float("inf") if value is None else value
+
+
+def _image_model_patterns(models, entry):
+    """图片分组的模型范围只保留生图模型，缺失时回退大厅卡片模型列表。"""
+    filtered = sorted({str(m).strip().lower() for m in (models or ())
+                      if is_image_model_name(str(m))})
+    if filtered:
+        return filtered
+    fallback = sorted({str(m).strip().lower() for m in (entry.get("image_models") or ())
+                      if is_image_model_name(str(m))})
+    return fallback or ["gpt-image-*"]
 
 
 def effective_multiplier(rate, cache_hit_rate,
@@ -245,16 +269,33 @@ def hall_entry(item):
 
     unhealthy_models = []
     model_health = {}
+    card_models = set()
     for card in item.get("model_cards") or []:
         if not isinstance(card, dict):
             continue
         model = str(card.get("model") or "").strip().lower()
         health = str(card.get("health") or "").strip().lower()
+        if model:
+            card_models.add(model)
         if not model or not health:
             continue
         model_health[model] = health
         if health in MODEL_UNHEALTHY_STATUSES:
             unhealthy_models.append(model)
+
+    supplier_image = bool(item.get("supplier_image"))
+    # 专用图片分组（supplier_image）或卡片模型全部是图片模型的分组，如
+    # 「图片分组」页签下按张计费的 Plus/Pro 组与 Image2原生。
+    image_only = bool(
+        supplier_image
+        or (card_models and all(is_image_model_name(m) for m in card_models))
+    )
+    image_models = sorted(
+        m for m in (card_models or model_health.keys()) if is_image_model_name(m)
+    )
+    image_price = _multiplier(item.get("image_price_1k"))
+    image_price_2k = _multiplier(item.get("image_price_2k"))
+    image_price_4k = _multiplier(item.get("image_price_4k"))
 
     range_cache = item.get("range_cache")
     range_cache = range_cache if isinstance(range_cache, dict) else {}
@@ -277,6 +318,12 @@ def hall_entry(item):
         "visible_in_hall": _bool_value(item.get("visible_in_hall")),
         "detection_status": str(detection.get("status") or "").strip().lower(),
         "detection_stages": stage_states,
+        "supplier_image": supplier_image,
+        "image_only": image_only,
+        "image_models": image_models if image_only else [],
+        "image_price": image_price if image_only else None,
+        "image_price_2k": image_price_2k if image_only else None,
+        "image_price_4k": image_price_4k if image_only else None,
         "badges": badge_labels(item.get("badges")),
         "reputation": badge_labels(item.get("reputation")),
         "unhealthy_models": sorted(set(unhealthy_models)),
@@ -305,9 +352,9 @@ def participation_reason(entry):
     """返回分组不参与号池的原因；参与时返回空字符串。
 
     ``entry`` 为空表示大厅快照中没有该分组（已下线、转为私有或 ID 变更）。
-    只允许大厅可见且模型检测 `passed` 的分组，“疑似”“未检测”与检测失败都
-    不参与。``available`` 仍是探针瞬时状态，不参与判定，否则会把整个号池
-    反复删空。
+    普通分组只允许大厅可见且模型检测 `passed` 的分组，“疑似”“未检测”与检测失败都
+    不参与；专用图片分组（``image_only``）豁免检测状态与降级角标以外的限制。
+    ``available`` 仍是探针瞬时状态，不参与判定，否则会把整个号池反复删空。
     """
     if not entry:
         return "供应商大厅未收录"
@@ -317,6 +364,10 @@ def participation_reason(entry):
     if badge:
         # 页面角标降级（例如“降级”筛选）意味着分组整体降智，不再参与选路与建 Key。
         return f"大厅标记降级({badge})"
+    if entry.get("image_only"):
+        # 图片分组按张计价，大厅的 model_detection 面向文本/综合模型（纯图片组
+        # 常为 null，个别如 Image2原生 为 detection_failed），不参与判定。
+        return ""
     status = str(entry.get("detection_status") or "").strip().lower()
     if status not in PARTICIPATION_DETECTION_STATUSES:
         return f"模型检测未通过({status or '未检测'})"
@@ -690,14 +741,23 @@ class AIHubAdapter(Sub2APIAdapter):
             capabilities = self.routing_capabilities(group)
             hall_entry_value = hall.get(str(group_id)) or {}
             capabilities = self._apply_hall_capabilities(capabilities, hall_entry_value)
+            image_only = bool(hall_entry_value.get("image_only"))
+            image_price = hall_entry_value.get("image_price")
+            cost_sort = _number_text(
+                image_price if image_only and image_price is not None else rate
+            )
             entries.append({
                 "source_key_id": item.get("id"), "key": item["key"], "label": label,
-                "sort": _number_text(rate), "key_name": key_name, "group_id": group_id,
+                "sort": _number_text(rate),
+                "key_name": key_name, "group_id": group_id,
                 "group_name": group_name, "platform": group.get("platform", ""),
-                "allow_image_generation": bool(group.get("allow_image_generation")),
+                "allow_image_generation": (
+                    True if image_only else bool(group.get("allow_image_generation"))
+                ),
                 "routing_capabilities": capabilities,
-                "effective_sort": _number_text(
-                    hall_entry_value.get("effective_multiplier")
+                "effective_sort": (
+                    cost_sort if image_only
+                    else _number_text(hall_entry_value.get("effective_multiplier"))
                 ),
             })
         await self._apply_group_model_cache(client, source, entries)
@@ -721,6 +781,30 @@ class AIHubAdapter(Sub2APIAdapter):
             model for model in entry.get("unhealthy_models") or []
             if str(model).strip()
         ]
+        if entry.get("image_only"):
+            # 图片分组只承接图片端点与生图模型；文本探测阶段失败不影响生图能力。
+            image_prices = {}
+            for tier, key in (("1k", "image_price"), ("2k", "image_price_2k"),
+                              ("4k", "image_price_4k")):
+                price = _multiplier(entry.get(key))
+                if price is not None:
+                    image_prices[tier] = price
+            image_caps = {
+                "platform": str(
+                    capabilities.get("platform") or entry.get("platform") or "openai"
+                ).strip().lower(),
+                "endpoint_families": ["images"],
+                "image_generation": True,
+                "image_group": True,
+                "image_prices": image_prices,
+                "model_patterns": _image_model_patterns(None, entry),
+                "model_list_known": True,
+            }
+            if unhealthy:
+                image_caps["rejected_models"] = sorted(
+                    {str(model).lower() for model in unhealthy}
+                )
+            return image_caps
         if unhealthy:
             existing = list(capabilities.get("rejected_models") or ())
             merged = sorted({*existing, *[str(model).lower() for model in unhealthy]})
@@ -736,6 +820,21 @@ class AIHubAdapter(Sub2APIAdapter):
                         capabilities["image_generation"] = False
                 # 全部端点都被屏蔽时保留原能力，交由 participation_reason 处理。
         return capabilities
+
+    async def _apply_group_model_cache(self, client, source, entries):
+        """拉取模型列表后，图片分组仍收敛到图片模型并只开放 images 端点。"""
+        entries = await super()._apply_group_model_cache(client, source, entries)
+        hall = source.get("hall_groups") or {}
+        for item in entries:
+            capabilities = item.get("routing_capabilities") or {}
+            if not capabilities.get("image_group"):
+                continue
+            entry = hall.get(str(item.get("group_id"))) or {}
+            capabilities["model_patterns"] = _image_model_patterns(
+                capabilities.get("model_patterns"), entry,
+            )
+            capabilities["model_list_known"] = True
+        return entries
 
     async def _delete_keys(self, client, source, session, keys, options=None):
         """删除 Key，全程限流。
@@ -869,6 +968,8 @@ class AIHubAdapter(Sub2APIAdapter):
 
     @staticmethod
     def _group_platform(group, entry=None):
+        if (entry or {}).get("image_only"):
+            return IMAGE_GROUP_PLATFORM
         platform = str(
             (entry or {}).get("platform") or (group or {}).get("platform") or ""
         ).strip().lower()
@@ -1297,18 +1398,30 @@ class AIHubAdapter(Sub2APIAdapter):
                 continue
             capabilities = self.routing_capabilities(group)
             capabilities = self._apply_hall_capabilities(capabilities, hall_item)
+            image_only = bool(hall_item.get("image_only"))
             if key in model_cache and capabilities and isinstance(model_cache[key], list):
                 models = list(model_cache[key])
                 configured = capabilities.get("model_patterns") or []
                 if capabilities.get("model_list_known"):
                     models = _models_allowed_by_limits(models, configured)
-                capabilities["model_patterns"] = models
+                capabilities["model_patterns"] = (
+                    _image_model_patterns(models, hall_item)
+                    if image_only else models
+                )
                 capabilities["model_list_known"] = True
-            effective = hall_item.get("effective_multiplier")
+            effective = (
+                hall_item.get("image_price") or hall_item.get("rate_multiplier")
+                if image_only else hall_item.get("effective_multiplier")
+            )
             catalog.append({
                 "id": group_id, "name": group.get("name", ""),
                 "platform": group.get("platform", ""),
-                "allow_image_generation": bool(group.get("allow_image_generation")),
+                "image_group": image_only,
+                "image_price_2k": hall_item.get("image_price_2k") if image_only else None,
+                "image_price_4k": hall_item.get("image_price_4k") if image_only else None,
+                "allow_image_generation": (
+                    True if image_only else bool(group.get("allow_image_generation"))
+                ),
                 "routing_capabilities": capabilities,
                 "rate_multiplier": _number_text(rates.get(key, group.get("rate_multiplier"))),
                 "effective_multiplier": _number_text(effective),

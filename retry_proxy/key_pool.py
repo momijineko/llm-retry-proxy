@@ -89,6 +89,23 @@ class KeyEntry:
                 normalized_capabilities["image_generation"] = bool(
                     capabilities.get("image_generation")
                 )
+            if "image_group" in capabilities:
+                normalized_capabilities["image_group"] = bool(
+                    capabilities.get("image_group")
+                )
+            if isinstance(capabilities.get("image_prices"), dict):
+                prices = {}
+                for tier, value in capabilities["image_prices"].items():
+                    tier_key = str(tier).strip().lower()
+                    if tier_key not in ("1k", "2k", "4k"):
+                        continue
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if number >= 0 and number != float("inf"):
+                        prices[tier_key] = number
+                normalized_capabilities["image_prices"] = prices
         self.routing_capabilities = normalized_capabilities
         auth = auth if isinstance(auth, dict) else {}
         self.auth_header = str(auth.get("header") or settings.key_auth_header).strip().lower()
@@ -240,6 +257,10 @@ class KeyPool:
         capabilities = entry.routing_capabilities
         if not capabilities:
             return False
+        if capabilities.get("image_group"):
+            # 专用图片分组只承接图片端点与生图模型，禁止文本流量误入。
+            if endpoint_family != "images" or (model and not _is_image_model(model)):
+                return False
         families = capabilities.get("endpoint_families", ())
         if (endpoint_family and "endpoint_families" in capabilities
                 and endpoint_family not in families):
@@ -269,11 +290,14 @@ class KeyPool:
         return any(entry.routing_capabilities for entry in self.entries)
 
     def for_request(self, model="", path="", endpoint_family="", model_scope="",
-                    ignore_manual_rules=False):
+                    ignore_manual_rules=False, image_size_tier=""):
         model = (model or "").lower()
         path = (path or "").lstrip("/").lower()
         endpoint_family = (endpoint_family or "").lower()
         model_scope = (model_scope or "").lower()
+        size_tier = str(image_size_tier or "").strip().lower()
+        if size_tier not in ("1k", "2k", "4k"):
+            size_tier = ""
         candidates = self.entries
         if endpoint_family and self.has_routing_capabilities():
             candidates = [entry for entry in candidates if self._capability_matches(
@@ -290,7 +314,17 @@ class KeyPool:
             selected = matched or [entry for entry in candidates if not entry.models and not entry.paths]
         if not selected:
             return None
-        workload = (endpoint_family or "other", model or "*")
+        image_only_view = bool(selected) and all(
+            (entry.routing_capabilities or {}).get("image_group")
+            for entry in selected
+        )
+        workload_model = model or "*"
+        if image_only_view:
+            # 不同尺寸按对应档位单价排序，并用独立视图避免粘性/排序互相覆盖。
+            tier = size_tier or "1k"
+            selected.sort(key=lambda entry: self._image_price_sort_value(entry, tier))
+            workload_model = f"{model or '*'}@{tier}"
+        workload = (endpoint_family or "other", workload_model)
         entry_ids = tuple(id(entry) for entry in selected)
         signature = (entry_ids, workload)
         view = self._views.get(signature)
@@ -303,7 +337,7 @@ class KeyPool:
         view.entries = selected
         view._view_entry_ids = entry_ids
         view._view_signature = signature
-        view.strategy = self.strategy
+        view.strategy = self._strategy_for_entries(selected)
         view.target_ttft_s = self.target_ttft_s
         view.target_cache_hit_rate = self.target_cache_hit_rate
         view.external_retest_weight = self.external_retest_weight
@@ -314,6 +348,27 @@ class KeyPool:
         self._view_access_sequence += 1
         view._last_view_access = self._view_access_sequence
         return view
+
+    def _image_price_sort_value(self, entry, tier):
+        prices = (entry.routing_capabilities or {}).get("image_prices") or {}
+        value = prices.get(tier)
+        if value is not None:
+            try:
+                price = Decimal(str(value))
+                if price.is_finite() and price >= 0:
+                    return price
+            except InvalidOperation:
+                pass
+        # 未提供分尺寸价格的分组（如 Image2原生）回退到成本排序值（名义倍率）。
+        return self._sort_value(entry)
+
+    def _strategy_for_entries(self, entries):
+        """专用图片分组视图固定最低成本优先，不套用文本缓存/TTFT 策略。"""
+        if entries and all(
+                (entry.routing_capabilities or {}).get("image_group")
+                for entry in entries):
+            return "cost"
+        return self.strategy
 
     def _adopt_view(self, workload, selected):
         """为新的候选集合挑一个可继承的视图。
@@ -1450,7 +1505,7 @@ def replace_key_pool(url: str, replacement: KeyPool, pools=None):
     previous._views = retained_views
     for signature, view in previous._views.items():
         view.provider = replacement.provider
-        view.strategy = replacement.strategy
+        view.strategy = previous._strategy_for_entries(view.entries)
         view.target_ttft_s = replacement.target_ttft_s
         view.target_cache_hit_rate = replacement.target_cache_hit_rate
         view.external_retest_weight = replacement.external_retest_weight

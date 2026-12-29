@@ -78,6 +78,11 @@ KEY_AUTH_SCHEME=           # 留空直接发送裸 Key
 - **参与判定**：仅允许 `visible_in_hall != false`、`model_detection.status == "passed"` 且大厅角标未标记降级的分组参与目录、建 Key 与路由；`available` 探针瞬时状态不参与判定。不通过分组立即退出路由，遗留 Key 需**连续两轮**判定不通过才删除。
   - **大厅角标（降级/通过）**：读取大厅 `badges` / `reputation`，并补充 `/api/v2/public/providers/media` 的卡片角标（分组 ID 分批请求），命中 `degraded`、`downgrade`、`降级`、`降智` 等标记的分组按“降级”处理（等同于检测未通过，不进入目录、自动建 Key 与路由）。角标接口失败时沿用上次结果，避免分组抖动；角标分布会写入同步状态并在管理页展示“大厅降级排除”计数。
 - **精细屏蔽**：`model_detection.stages` 中 `text` / `image` 失败仅移除对应端点族；`model_cards[].health == "failed"` 的模型写入 `rejected_models`（仅避开该模型）。
+- **专用图片分组（「图片分组」页签）**：`supplier_image=true` 或 `model_cards` 全为生图模型的分组识别为图片分组。
+  - **参与规则**：豁免 `model_detection.status == "passed"` 判定（纯图片组通常无 `model_detection`，`Image2原生` 可能为 `detection_failed`），仍要求大厅可见、active 且无降级角标；不进入目录/建 Key/路由的限制不再误伤它们。
+  - **能力隔离**：只开放 `images` 端点族、`image_generation=true` 并标记 `image_group`；模型列表只保留图片模型，运行时拒绝文本模型与文本端点请求，也不会因 `image` 探测阶段失败被关掉生图。
+  - **自动建 Key 与改绑**：作为独立的 `image` 逻辑平台参与平台保底 + 比例配额，不挤占 `openai` 文本分组名额；失效/熔断的图片 Key 优先改绑到未覆盖图片分组。
+  - **便宜优先**：建 Key 排序按 `image_price_1k`（缺失时回退名义倍率）从低到高，不使用缓存折算倍率。运行 `/v1/images/*` 请求会从请求体 `size` 解析尺寸档位（`1024x1024`/`1536x1024` 算 1K，`2048x2048`/`2560x1440` 或最长边 ≤ 2560 算 2K，`4096x4096`/`3840x2160` 等算 4K，也支持 `1k`/`2k`/`4k` 字面量；未传或 `auto` 按 1K），按对应档位单价（1K/2K/4K 缺报价的分组回退名义倍率）从低到高选路；不同尺寸使用独立视图，候选全是专用图片分组时固定 `cost` 策略，不受文本缓存/TTFT 策略影响。
 - **有效倍率排序**：优先采用大厅 `effective_multiplier`（缺失时按 `名义倍率 × (1 - 0.9·CH) / (1 - 0.9·参考CH)` 本地计算）。
 - **自动补齐、200 上限与改绑轮换**：开启「同步时自动补齐 Key」后，受 `AIHUB_MAX_KEYS`（默认 `200`）约束：
   - **多平台保底 + 比例配额**：`passed` 分组总数超过上限时，按平台保底 `5` 个名额（不足按实际数量）+ 剩余名额按比例分配，避免单一低价平台占满槽位。

@@ -1,6 +1,8 @@
 import json
 import re
 
+_IMAGE_SIZE_TIER_RE = re.compile(r"^(\d+)\s*[x×]\s*(\d+)$")
+
 
 MODEL_REJECTION_CODES = {
     "invalid_model", "model_not_found", "unsupported_model",
@@ -53,6 +55,37 @@ def classify_endpoint_family(path):
         if family in segments:
             return family
     return ""
+
+
+def parse_image_size_tier(body):
+    """Parse OpenAI image ``size`` into a 1k/2k/4k price tier; '' when unknown.
+
+    支持 ``1024x1024`` / ``1536x1024``（1K）、``2048x2048`` / ``2560x1440``（2K）、
+    ``4096x4096`` / ``3840x2160``（4K）以及 ``1k``/``2k``/``4k`` 写法。
+    """
+    if not body:
+        return ""
+    try:
+        payload = json.loads(body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    size = str(payload.get("size") or "").strip().lower()
+    if size in ("1k", "2k", "4k"):
+        return size
+    match = _IMAGE_SIZE_TIER_RE.match(size)
+    if not match:
+        return ""
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        return ""
+    longest = max(width, height)
+    if longest <= 1536:
+        return "1k"
+    if longest <= 2560:
+        return "2k"
+    return "4k"
 
 
 def is_image_model_name(model):

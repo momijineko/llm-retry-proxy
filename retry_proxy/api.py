@@ -18,7 +18,8 @@ from .routes import (ROUTES, build_proxy_url, is_excluded_path, is_proxy_api_pat
                      match_route, route_headers_for)
 from .key_pool import KEY_POOLS
 from .model_capabilities import (classify_endpoint_family, is_image_model_name,
-                                 is_model_rejection_response)
+                                 is_model_rejection_response,
+                                 parse_image_size_tier)
 from . import protocol
 from .retry import (
     _mark_key_failure,
@@ -902,6 +903,9 @@ def create_handlers(service, store, pool_sync=None):
         )
         request_pool = base_pool.for_request(
             model_name, remaining, endpoint_family, model_scope,
+            image_size_tier=(
+                parse_image_size_tier(body) if endpoint_family == "images" else ""
+            ),
         ) if pool_access and not model_list_request else base_pool if model_list_request else None
         # Claude 模型只出现在 anthropic（messages）分组里。客户端用 Responses
         # 协议请求时，先看有没有原生 responses 分组；没有再按 messages 分组

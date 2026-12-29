@@ -8,6 +8,7 @@ from retry_proxy.sync_adapters import ADAPTERS, PoolSyncError
 from retry_proxy.sync_adapters.aihub import (AUTO_CREATE_MAX_PER_ROUND,
                                              AIHubAdapter,
                                              DEFAULT_REFERENCE_CACHE_HIT_RATE,
+                                             IMAGE_GROUP_PLATFORM,
                                              badge_labels, effective_multiplier,
                                              hall_entry, media_labels_by_group,
                                              participation_reason,
@@ -38,7 +39,9 @@ def hall_response(items):
 
 def hall_item(group_id, *, available=True, status="passed", visible=True, code=None,
               stages=None, cards=None, cache_hit=None, rate=0.1, effective=None,
-              success_rate=0.98, excluded_models=None, badges=None, reputation=None):
+              success_rate=0.98, excluded_models=None, badges=None, reputation=None,
+              supplier_image=False, image_price=None, no_detection=False,
+              image_price_2k=None, image_price_4k=None):
     item = {
         "group_id": group_id,
         "code": code or f"G{group_id}",
@@ -49,13 +52,22 @@ def hall_item(group_id, *, available=True, status="passed", visible=True, code=N
         "success_rates": {"1h": success_rate},
         "sla": success_rate,
         "long_context_pricing_enabled": False,
-        "model_detection": {"status": status, "applicable": True,
-                            "stages": stages or {}},
+        "model_detection": None if no_detection else {
+            "status": status, "applicable": True, "stages": stages or {},
+        },
         "model_cards": [
             {"model": model, "health": health}
             for model, health in (cards or [])
         ],
     }
+    if supplier_image:
+        item["supplier_image"] = True
+    if image_price is not None:
+        item["image_price_1k"] = image_price
+    if image_price_2k is not None:
+        item["image_price_2k"] = image_price_2k
+    if image_price_4k is not None:
+        item["image_price_4k"] = image_price_4k
     if cache_hit is not None:
         item["range_cache"] = {
             "ready": True, "weighted_cache_hit_rate": cache_hit,
@@ -1089,3 +1101,168 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(platforms_in_pool.count("anthropic"), 2)
 
 
+    def test_image_group_participation_exempts_detection_status(self):
+        pure = hall_entry(hall_item(
+            1102, no_detection=True, supplier_image=True, image_price=0.04,
+            cards=[("gpt-image-2", "unknown")], rate=1.0,
+        ))
+        self.assertTrue(pure["image_only"])
+        self.assertEqual(participation_reason(pure), "")
+        self.assertAlmostEqual(pure["image_price"], 0.04)
+
+        native = hall_entry(hall_item(
+            36, status="detection_failed", image_price=None, rate=1.0,
+            stages={"detection": {"published_state": "failed"},
+                    "image": {"published_state": "failed"},
+                    "text": {"published_state": "failed"}},
+            cards=[("gpt-image-2.6-sunburst", "insufficient"),
+                   ("gpt-image-2", "insufficient")],
+        ))
+        self.assertTrue(native["image_only"])
+        self.assertEqual(participation_reason(native), "")
+
+        # 未上架和降级角标仍然排除
+        hidden = hall_entry(hall_item(
+            2, visible=False, no_detection=True, supplier_image=True,
+        ))
+        self.assertEqual(participation_reason(hidden), "大厅已下架")
+        degraded = hall_entry(hall_item(
+            3, no_detection=True, supplier_image=True, badges=["degraded"],
+        ))
+        self.assertIn("大厅标记降级", participation_reason(degraded))
+        # 文本分组不受影响
+        self.assertIn("模型检测未通过", participation_reason(
+            hall_entry(hall_item(4, status="not_tested"))
+        ))
+
+    async def test_image_group_fetch_capabilities_cost_sort_and_keep_keys(self):
+        adapter = AIHubAdapter()
+        img_cards = [
+            ("gpt-image-2.6-sunburst", "healthy"),
+            ("gpt-image-2.5-flare", "insufficient"),
+        ]
+        groups_list = [
+            group(101, name="img-cheap"), group(102, name="img-mid"),
+            group(1, name="text"),
+        ]
+        groups_list[0]["allow_image_generation"] = False
+        groups_list[0]["rate_multiplier"] = 1.0
+        groups_list[1]["rate_multiplier"] = 1.0
+        hall_list = [
+            hall_item(101, no_detection=True, supplier_image=True,
+                      image_price=0.05, image_price_2k=0.06, image_price_4k=0.08,
+                      rate=1.0, cards=img_cards),
+            hall_item(102, status="detection_failed", image_price=0.02, rate=1.0,
+                      stages={"image": {"published_state": "failed"}},
+                      cards=img_cards),
+            hall_item(1, rate=0.05),
+        ]
+        client = FakeAIHubClient(
+            groups=groups_list,
+            keys=[key(11, 101, "sk-i101"), key(12, 102, "sk-i102"),
+                  key(1, 1, "sk-t1")],
+            hall=hall_list,
+        )
+        state = source()
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            _sess, entries = await adapter.fetch(client, state, session())
+            # 连续两轮也不会被当作不可用 Key 删除
+            _sess, entries = await adapter.fetch(client, state, session())
+
+        self.assertEqual(client.deleted, [])
+        by_group = {str(e["group_id"]): e for e in entries}
+        self.assertEqual(set(by_group), {"1", "101", "102"})
+        for gid, expected_sort in (("101", "0.05"), ("102", "0.02")):
+            item = by_group[gid]
+            caps = item["routing_capabilities"]
+            self.assertTrue(item["allow_image_generation"])
+            self.assertEqual(item["sort"], "1")
+            self.assertEqual(item["effective_sort"], expected_sort)
+            self.assertEqual(caps["endpoint_families"], ["images"])
+            self.assertTrue(caps["image_generation"])
+            self.assertTrue(caps["image_group"])
+            # FakeAIHubClient 的 /v1/models 返回 gpt-5.4，会被过滤回图片模型
+            self.assertTrue(all("image" in m for m in caps["model_patterns"]))
+            self.assertTrue(caps["model_list_known"])
+        self.assertEqual(
+            by_group["101"]["routing_capabilities"]["image_prices"],
+            {"1k": 0.05, "2k": 0.06, "4k": 0.08},
+        )
+        self.assertFalse(by_group["1"]["routing_capabilities"].get("image_group", False))
+
+        _sess, cat = await adapter.catalog(client, state, session())
+        cat_img = {g["id"]: g for g in cat if g.get("image_group")}
+        self.assertEqual(set(cat_img), {101, 102})
+        self.assertTrue(all(g["allow_image_generation"] for g in cat_img.values()))
+        self.assertEqual(cat_img[101]["routing_capabilities"]["endpoint_families"], ["images"])
+
+    async def test_image_groups_have_separate_quota_bucket_and_cheap_rank(self):
+        groups_by_id = {}
+        hall = {}
+        for idx in range(10):
+            gid = idx + 1
+            groups_by_id[str(gid)] = group(gid)
+            hall[str(gid)] = hall_entry(hall_item(gid, rate=0.05 + idx * 0.01))
+        for idx, price in enumerate((0.09, 0.02, 0.05, 0.2)):
+            gid = 100 + idx
+            groups_by_id[str(gid)] = group(gid)
+            hall[str(gid)] = hall_entry(hall_item(
+                gid, no_detection=True, supplier_image=True, image_price=price,
+                cards=[("gpt-image-2", "healthy")],
+            ))
+
+        quotas, target_ids, ordered, by_platform = (
+            AIHubAdapter._allocate_platform_targets(
+                groups_by_id, set(groups_by_id), hall, max_keys=10,
+            )
+        )
+        self.assertIn(IMAGE_GROUP_PLATFORM, by_platform)
+        ordered_image_ids = [
+            str(gid) for _rank, gid, _group in by_platform[IMAGE_GROUP_PLATFORM]
+        ]
+        self.assertEqual(
+            ordered_image_ids, ["101", "102", "100", "103"],
+        )  # 0.02 < 0.05 < 0.09 < 0.2
+        image_quota = quotas[IMAGE_GROUP_PLATFORM]
+        self.assertGreaterEqual(image_quota, 1)
+        self.assertLess(image_quota, 4)
+        for expected_gid in ordered_image_ids[:image_quota]:
+            self.assertIn(expected_gid, target_ids)
+        for excluded_gid in ordered_image_ids[image_quota:]:
+            self.assertNotIn(excluded_gid, target_ids)
+        image_ranks = [
+            rank for rank, _gid, _group, plat in ordered
+            if plat == IMAGE_GROUP_PLATFORM
+        ]
+        self.assertEqual(image_ranks, sorted(image_ranks))
+        # 文本 openai 配额不会被图片分组吞掉
+        self.assertGreater(quotas["openai"], quotas.get(IMAGE_GROUP_PLATFORM, 0))
+
+    async def test_unhealthy_image_key_rebinds_to_image_group_not_text(self):
+        adapter = AIHubAdapter()
+        img_cards = [("gpt-image-2", "healthy")]
+        groups_list = [group(1), group(2), group(3), group(4)]
+        hall_list = [
+            hall_item(1, no_detection=True, supplier_image=True, image_price=0.05,
+                      cards=img_cards),
+            hall_item(2, no_detection=True, supplier_image=True, image_price=0.06,
+                      cards=img_cards),
+            hall_item(3, rate=0.01, effective=0.01),
+            hall_item(4, rate=0.02, effective=0.02),
+        ]
+        client = FakeAIHubClient(
+            groups=groups_list,
+            keys=[key(11, 1, "sk-img1"), key(44, 4, "sk-t4")],
+            hall=hall_list,
+        )
+        state = source()
+        state["auto_create_keys"] = True
+        state["max_keys"] = 10
+        state["_runtime_key_health"] = {
+            "sk-img1": {"consecutive_failures": 5, "cooled": True},
+        }
+        with patch("retry_proxy.sync_adapters.aihub.settings.key_pool_create_delay", 0):
+            await adapter.fetch(client, state, session())
+        # 虽然文本组 3 倍率更低且也未覆盖，图片 Key 仍优先改绑到未覆盖图片组 2
+        self.assertIn((11, 2), client.rebound)
+        self.assertNotIn((11, 3), client.rebound)

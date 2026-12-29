@@ -1913,5 +1913,134 @@ class KeyPoolCooldownWaitTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(route["last_used"], 0.0)
 
 
+class ImageGroupRoutingTests(unittest.TestCase):
+    def test_image_group_view_is_cost_first_and_isolated_from_text(self):
+        def image_caps():
+            return {
+                "platform": "openai", "endpoint_families": ["images"],
+                "image_generation": True, "image_group": True,
+                "model_patterns": ["gpt-image-*"], "model_list_known": True,
+            }
+
+        entries = [
+            KeyEntry("img-expensive", "img-expensive", sort="0.05",
+                     group_id="g-expensive", routing_capabilities=image_caps(),
+                     effective_sort="0.05"),
+            KeyEntry("text-cheap", "text-cheap", sort="0.01", group_id="g-text",
+                     routing_capabilities={
+                         "platform": "openai", "endpoint_families": ["chat"],
+                         "model_patterns": ["gpt-*"], "model_list_known": True,
+                     }),
+            KeyEntry("img-cheap", "img-cheap", sort="0.02", group_id="g-cheap",
+                     routing_capabilities=image_caps(), effective_sort="0.02"),
+        ]
+        pool = KeyPool([])
+        pool.entries = entries
+        pool.finalize_entries()
+        pool.strategy = "balanced"
+
+        with patch("retry_proxy.key_pool.settings.key_sticky", 0):
+            image_view = pool.for_request(
+                "gpt-image-2", "v1/images/generations", "images",
+            )
+            self.assertEqual(image_view.strategy, "cost")
+            self.assertEqual(
+                {e.group_id for e in image_view.entries},
+                {"g-cheap", "g-expensive"},
+            )
+            self.assertEqual(image_view.pick().key, "img-cheap")
+            self.assertEqual(
+                image_view.pick(exclude_keys={"img-cheap"}).key,
+                "img-expensive",
+            )
+
+            # 未显式传 model 的图片请求也能使用图片分组
+            no_model_view = pool.for_request("", "v1/images/generations", "images")
+            self.assertEqual(no_model_view.strategy, "cost")
+            self.assertEqual(no_model_view.pick().key, "img-cheap")
+
+            # 文本请求永远不会选中图片分组，且保持原调度策略
+            chat_view = pool.for_request("gpt-5.4", "v1/chat/completions", "chat")
+            self.assertEqual(chat_view.strategy, "balanced")
+            self.assertEqual(chat_view.pick().key, "text-cheap")
+
+            # 普通文本模型即使走 images 路径也不会落到图片分组
+            self.assertIsNone(pool.for_request(
+                "gpt-5.4", "v1/images/generations", "images",
+            ))
+
+    def test_image_size_tier_parsing(self):
+        from retry_proxy.model_capabilities import parse_image_size_tier
+
+        cases = {
+            "1024x1024": "1k", "1536x1024": "1k", "1024x1536": "1k",
+            "2048x2048": "2k", "2560x1440": "2k",
+            "4096x4096": "4k", "3840x2160": "4k",
+            "1K": "1k", " 2k ": "2k", "4k": "4k",
+            "auto": "", "": "", "bad": "", "0x1024": "",
+        }
+        for size, expected in cases.items():
+            with self.subTest(size=size):
+                self.assertEqual(
+                    parse_image_size_tier(json.dumps({"size": size})), expected,
+                )
+        self.assertEqual(parse_image_size_tier(b"{}"), "")
+        self.assertEqual(parse_image_size_tier(b"not-json"), "")
+
+    def test_image_group_view_sorts_by_requested_size_price(self):
+        def make_entry(key, group_id, prices, default_sort):
+            return KeyEntry(
+                key, key, sort="1", group_id=group_id,
+                effective_sort=str(default_sort),
+                routing_capabilities={
+                    "platform": "openai", "endpoint_families": ["images"],
+                    "image_generation": True, "image_group": True,
+                    "image_prices": prices,
+                    "model_patterns": ["gpt-image-*"], "model_list_known": True,
+                },
+            )
+
+        entries = [
+            # 1K 最便宜，但 2K/4K 明显贵
+            make_entry("a-1k-cheap", "g-a",
+                       {"1k": 0.01, "2k": 0.1, "4k": 0.2}, 0.01),
+            # 1K 贵一点，但 2K/4K 最便宜
+            make_entry("b-2k-cheap", "g-b",
+                       {"1k": 0.04, "2k": 0.02, "4k": 0.03}, 0.04),
+            # 无分尺寸报价（如 Image2原生）回退名义倍率 1.0
+            make_entry("c-no-price", "g-c", {}, 1.0),
+        ]
+        pool = KeyPool([])
+        pool.entries = entries
+        pool.finalize_entries()
+        pool.strategy = "balanced"
+
+        with patch("retry_proxy.key_pool.settings.key_sticky", 0):
+            v1k = pool.for_request(
+                "gpt-image-2", "v1/images/generations", "images",
+                image_size_tier="1k",
+            )
+            v2k = pool.for_request(
+                "gpt-image-2", "v1/images/generations", "images",
+                image_size_tier="2k",
+            )
+            v4k = pool.for_request(
+                "gpt-image-2", "v1/images/generations", "images",
+                image_size_tier="4k",
+            )
+            default_v = pool.for_request(
+                "gpt-image-2", "v1/images/generations", "images",
+            )
+
+            self.assertIsNot(v1k, v2k)
+            self.assertIs(default_v, v1k)
+            self.assertEqual(v1k.pick().key, "a-1k-cheap")
+            self.assertEqual(v2k.pick().key, "b-2k-cheap")
+            self.assertEqual(v4k.pick().key, "b-2k-cheap")
+            # 切换尺寸后互不污染视图顺序
+            self.assertEqual(v1k.pick().key, "a-1k-cheap")
+            self.assertEqual(v1k.strategy, "cost")
+
+
 if __name__ == "__main__":
     unittest.main()
