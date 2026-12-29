@@ -1820,6 +1820,8 @@ class PoolSyncManager:
                     1 for entry in (source.get("hall_groups") or {}).values()
                     if isinstance(entry, dict) and entry.get("blocked_reason")
                 ),
+                "degraded": source.get("hall_degraded_count", 0),
+                "badges": dict(source.get("hall_badge_summary") or {}),
             },
             "check_model": source.get("check_model", ""),
             "key_count": len(visible_entries), "keys": visible_entries,

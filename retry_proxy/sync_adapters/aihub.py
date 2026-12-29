@@ -25,6 +25,8 @@ access token 调用它，401 时刷新一次令牌后重试。本适配器在 Su
 精简快照，不保存原始条目。
 """
 
+import collections
+import os
 import time
 import uuid
 
@@ -37,6 +39,17 @@ from .sub2api import Sub2APIAdapter, _models_allowed_by_limits, _number_text, _u
 # “检测通过”筛选也是这个状态；其余状态（``suspected``、``not_tested``、
 # ``detection_failed`` 等）与缺失状态都不参与目录、建 Key 与路由。
 PARTICIPATION_DETECTION_STATUSES = frozenset({"passed"})
+
+# 大厅卡片角标中表示“降级/降智”的标记。页面的“降级/通过”筛选就是这层含义：
+# 命中任一项的分组不会参与选路、自动建 Key，也不会被选为候选。
+DEGRADED_BADGE_MARKERS = (
+    "degraded", "degrade", "downgrade", "downgraded", "降级", "降智",
+)
+# 角标归一化时忽略的键：时间戳/ID 不参与语义，图片类字段体积大且无分类信息。
+_BADGE_IGNORED_KEYS = frozenset({
+    "group_id", "id", "generated_at", "expires_at", "updated_at", "created_at",
+    "color", "tone", "icon", "image", "image_url", "svg", "background",
+})
 
 # 检测阶段 -> 该阶段失败时应排除的端点族。
 STAGE_ENDPOINT_FAMILIES = {
@@ -57,6 +70,10 @@ DEFAULT_CACHE_DISCOUNT = 0.9
 DEFAULT_REFERENCE_CACHE_HIT_RATE = 0.7542126
 
 PROVIDERS_PATH = "/api/v2/public/providers"
+# 大厅卡片角标（页面的“降级/通过”筛选）来自独立的媒体接口，单个分组请求只
+# 返回角标元数据；按分组 ID 分批拉取，失败时沿用上次快照。
+MEDIA_PATH = "/api/v2/public/providers/media"
+MEDIA_BATCH = 100
 # 旧版大厅接口已被上游下线（固定返回 410 “Provider Hall V1 has been
 # retired”），只在新路径确认不存在时探测一次，避免把 410 当成真实错误。
 PROVIDERS_LEGACY_PATH = "/api/v1/public/providers"
@@ -153,6 +170,60 @@ def effective_multiplier(rate, cache_hit_rate,
     return rate * (1 - discount * cache_hit_rate) / denominator
 
 
+def badge_labels(value):
+    """把大厅角标归一化成小写标签列表。
+
+    大厅的 ``badges`` / ``reputation`` 字段在不同上版本里有字符串、对象与
+    布尔标记几种形态（例如 ``"degraded"``、``{"code": "degraded",
+    "label": "降级"}``、``{"degraded": true}``），这里统一拆成标签串，
+    供 :func:`degraded_badge` 做降级判定与界面展示。
+    """
+    labels = []
+
+    def add(text):
+        if len(labels) >= 8:
+            return
+        raw = str(text or "").strip()
+        if not raw:
+            return
+        leaf = raw.rsplit("/", 1)[-1].split("?", 1)[0].strip().lower()
+        if leaf and leaf not in labels:
+            labels.append(leaf[:40])
+
+    def walk(node, depth):
+        if depth > 4 or len(labels) >= 8:
+            return
+        if isinstance(node, str):
+            add(node)
+        elif isinstance(node, dict):
+            for key, item in node.items():
+                name = str(key).strip().lower()
+                if name in _BADGE_IGNORED_KEYS:
+                    continue
+                if isinstance(item, bool):
+                    if item:
+                        add(name)
+                    continue
+                walk(item, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+
+    walk(value, 0)
+    return labels
+
+
+def degraded_badge(entry):
+    """返回导致排除的降级角标；没有降级标记时返回空串。"""
+    if not entry:
+        return ""
+    for label in list(entry.get("badges") or ()) + list(entry.get("reputation") or ()):
+        lowered = str(label).lower()
+        if any(marker in lowered for marker in DEGRADED_BADGE_MARKERS):
+            return str(label)
+    return ""
+
+
 def hall_entry(item):
     """把大厅条目归一化为本适配器使用的精简结构。
 
@@ -206,6 +277,8 @@ def hall_entry(item):
         "visible_in_hall": _bool_value(item.get("visible_in_hall")),
         "detection_status": str(detection.get("status") or "").strip().lower(),
         "detection_stages": stage_states,
+        "badges": badge_labels(item.get("badges")),
+        "reputation": badge_labels(item.get("reputation")),
         "unhealthy_models": sorted(set(unhealthy_models)),
         "model_health": model_health,
         "cache_hit_rate": cache_hit_rate,
@@ -240,6 +313,10 @@ def participation_reason(entry):
         return "供应商大厅未收录"
     if entry.get("visible_in_hall") is False:
         return "大厅已下架"
+    badge = degraded_badge(entry)
+    if badge:
+        # 页面角标降级（例如“降级”筛选）意味着分组整体降智，不再参与选路与建 Key。
+        return f"大厅标记降级({badge})"
     status = str(entry.get("detection_status") or "").strip().lower()
     if status not in PARTICIPATION_DETECTION_STATUSES:
         return f"模型检测未通过({status or '未检测'})"
@@ -305,6 +382,31 @@ def _hall_items(payload):
     if not isinstance(items, list):
         raise PoolSyncError("AIHub 供应商大厅响应格式无法识别")
     return items
+
+
+def media_labels_by_group(payload):
+    """把大厅角标接口的返回归一化成 ``{group_id: [labels]}``。"""
+    items = payload
+    if isinstance(payload, dict):
+        for key in ("items", "groups", "data", "providers", "media"):
+            value = payload.get(key)
+            if isinstance(value, (list, dict)):
+                items = value
+                break
+    labels = {}
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            group_id = item.get("group_id", item.get("id"))
+            if group_id in (None, ""):
+                continue
+            labels[str(group_id)] = badge_labels(item)
+    elif isinstance(items, dict):
+        for group_id, value in items.items():
+            if str(group_id).strip().isdigit():
+                labels[str(group_id)] = badge_labels(value)
+    return labels
 
 
 class AIHubAdapter(Sub2APIAdapter):
@@ -375,11 +477,111 @@ class AIHubAdapter(Sub2APIAdapter):
             group_id = entry.get("group_id")
             if group_id in (None, ""):
                 continue
-            entry["blocked_reason"] = participation_reason(entry)
             groups[str(group_id)] = entry
+        previous = source.get("hall_groups")
+        previous = previous if isinstance(previous, dict) else {}
+        session, media = await self._merge_media(
+            client, source, session, groups, previous,
+        )
+        for group_id, entry in groups.items():
+            entry["blocked_reason"] = participation_reason(entry)
+        self._log_badge_summary(source, groups)
         source["hall_groups"] = groups
         source["hall_synced_at"] = time.time()
         return session, groups
+
+    async def _merge_media(self, client, source, session, groups, previous):
+        """把大厅角标接口的结果合并进快照；失败时沿用上次角标，避免抖动。"""
+        error = ""
+        media = {}
+        if groups:
+            try:
+                session, media = await self._fetch_media(
+                    client, source, session, list(groups),
+                )
+            except Exception as exc:
+                error = str(exc)
+        if error != (source.get("hall_media_error") or ""):
+            source["hall_media_error"] = error
+            if error:
+                logger.warning(
+                    f"AIHub 大厅角标读取失败，沿用上次结果: "
+                    f"upstream={source['base_url']} error={error}"
+                )
+            else:
+                logger.info(
+                    f"AIHub 大厅角标接口可用: upstream={source['base_url']}"
+                )
+        for group_id, entry in groups.items():
+            labels = media.get(group_id)
+            if labels is None:
+                cached = previous.get(group_id) or {}
+                labels = list(cached.get("badges") or ())
+            # 列表接口偶尔也直接带 badges，两个来源取并集后去重。
+            entry["badges"] = list(dict.fromkeys(
+                list(entry.get("badges") or ()) + list(labels)
+            ))
+        return session, media
+
+    async def _fetch_media(self, client, source, session, group_ids):
+        """分批读取大厅角标（页面的“降级/通过”筛选数据）。"""
+        base_url = source["base_url"].rstrip("/")
+        timezone = os.environ.get("TZ") or "Asia/Shanghai"
+        labels = {}
+        for start in range(0, len(group_ids), MEDIA_BATCH):
+            batch = group_ids[start:start + MEDIA_BATCH]
+            params = {"group_ids": ",".join(batch), "timezone": timezone}
+            session, response = await self._media_request(
+                client, source, session, base_url, params,
+            )
+            if response.status_code >= 400:
+                raise PoolSyncError(
+                    f"大厅角标接口返回 HTTP {response.status_code}"
+                )
+            labels.update(media_labels_by_group(_unwrap(response)))
+        return session, labels
+
+    async def _media_request(self, client, source, session, base_url, params):
+        """请求角标接口；401 时刷新一次令牌后重试。"""
+        headers = self._headers(session.get("access_token"))
+        response = await request_with_retry(
+            client, "GET", base_url + MEDIA_PATH, params=params,
+            headers=headers, timeout=30,
+        )
+        if response.status_code == 401 and session.get("refresh_token"):
+            session["access_token"] = ""
+            session = await self._refresh(client, source, session)
+            headers = self._headers(session.get("access_token"))
+            response = await request_with_retry(
+                client, "GET", base_url + MEDIA_PATH, params=params,
+                headers=headers, timeout=30,
+            )
+        return session, response
+
+    @staticmethod
+    def _log_badge_summary(source, groups):
+        """记录大厅角标分布（变化时打一行），供确认“降级/通过”筛选已经生效。"""
+        counts = collections.Counter(
+            label for entry in groups.values()
+            for label in (list(entry.get("badges") or ())
+                          + list(entry.get("reputation") or ()))
+        )
+        summary = dict(counts.most_common(20))
+        degraded = sum(
+            1 for entry in groups.values() if degraded_badge(entry)
+        )
+        if (summary == (source.get("hall_badge_summary") or {})
+                and degraded == source.get("hall_degraded_count")):
+            return
+        source["hall_badge_summary"] = summary
+        source["hall_degraded_count"] = degraded
+        detail = ", ".join(
+            f"{label}×{count}" for label, count in summary.items()
+        ) or "无"
+        logger.info(
+            f"AIHub 大厅角标: upstream={source['base_url']} {detail}"
+            f" 降级排除={degraded}个"
+        )
 
     # ---------------------------------------------------------------- 同步
 

@@ -75,7 +75,8 @@ KEY_AUTH_SCHEME=           # 留空直接发送裸 Key
 
 #### AIHub 适配器专项规则
 
-- **参与判定**：仅允许 `visible_in_hall != false` 且 `model_detection.status == "passed"` 的分组参与目录、建 Key 与路由；`available` 探针瞬时状态不参与判定。不通过分组立即退出路由，遗留 Key 需**连续两轮**判定不通过才删除。
+- **参与判定**：仅允许 `visible_in_hall != false`、`model_detection.status == "passed"` 且大厅角标未标记降级的分组参与目录、建 Key 与路由；`available` 探针瞬时状态不参与判定。不通过分组立即退出路由，遗留 Key 需**连续两轮**判定不通过才删除。
+  - **大厅角标（降级/通过）**：读取大厅 `badges` / `reputation`，并补充 `/api/v2/public/providers/media` 的卡片角标（分组 ID 分批请求），命中 `degraded`、`downgrade`、`降级`、`降智` 等标记的分组按“降级”处理（等同于检测未通过，不进入目录、自动建 Key 与路由）。角标接口失败时沿用上次结果，避免分组抖动；角标分布会写入同步状态并在管理页展示“大厅降级排除”计数。
 - **精细屏蔽**：`model_detection.stages` 中 `text` / `image` 失败仅移除对应端点族；`model_cards[].health == "failed"` 的模型写入 `rejected_models`（仅避开该模型）。
 - **有效倍率排序**：优先采用大厅 `effective_multiplier`（缺失时按 `名义倍率 × (1 - 0.9·CH) / (1 - 0.9·参考CH)` 本地计算）。
 - **自动补齐、200 上限与改绑轮换**：开启「同步时自动补齐 Key」后，受 `AIHUB_MAX_KEYS`（默认 `200`）约束：

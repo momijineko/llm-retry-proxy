@@ -8,7 +8,8 @@ from retry_proxy.sync_adapters import ADAPTERS, PoolSyncError
 from retry_proxy.sync_adapters.aihub import (AUTO_CREATE_MAX_PER_ROUND,
                                              AIHubAdapter,
                                              DEFAULT_REFERENCE_CACHE_HIT_RATE,
-                                             effective_multiplier, hall_entry,
+                                             badge_labels, effective_multiplier,
+                                             hall_entry, media_labels_by_group,
                                              participation_reason,
                                              stage_disabled_families)
 
@@ -37,7 +38,7 @@ def hall_response(items):
 
 def hall_item(group_id, *, available=True, status="passed", visible=True, code=None,
               stages=None, cards=None, cache_hit=None, rate=0.1, effective=None,
-              success_rate=0.98, excluded_models=None):
+              success_rate=0.98, excluded_models=None, badges=None, reputation=None):
     item = {
         "group_id": group_id,
         "code": code or f"G{group_id}",
@@ -65,6 +66,10 @@ def hall_item(group_id, *, available=True, status="passed", visible=True, code=N
         item["effective_multiplier"] = effective
     if excluded_models:
         item["_excluded"] = excluded_models
+    if badges is not None:
+        item["badges"] = badges
+    if reputation is not None:
+        item["reputation"] = reputation
     return item
 
 
@@ -83,11 +88,15 @@ def key(key_id, group_id, key_value=None, status="active"):
 
 
 class FakeAIHubClient:
-    def __init__(self, groups, keys, hall, rates=None):
+    def __init__(self, groups, keys, hall, rates=None, media=None,
+                 media_status=200):
         self.groups = groups
         self.keys = keys
         self.hall = hall
         self.rates = rates or {}
+        self.media = media or {}
+        self.media_status = media_status
+        self.media_calls = []
         self.deleted = []
         self.created = []
         self.rebound = []
@@ -107,6 +116,18 @@ class FakeAIHubClient:
                     request=httpx.Request("GET", url),
                 )
             return hall_response(self.hall)
+        if url.endswith("/api/v2/public/providers/media"):
+            requested = (params or {}).get("group_ids", "").split(",")
+            self.media_calls.append(list(requested))
+            if self.media_status != 200:
+                return httpx.Response(
+                    self.media_status, json={"code": self.media_status},
+                    request=httpx.Request("GET", url),
+                )
+            return api_response({"items": [
+                {"group_id": group_id, "badges": self.media[group_id]}
+                for group_id in requested if group_id in self.media
+            ]})
         if url.endswith("/api/v1/public/providers"):
             return httpx.Response(
                 410, json={"code": 410,
@@ -243,6 +264,100 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
             "未检测",
             participation_reason(hall_entry(hall_item(1, status=""))),
         )
+
+    def test_badge_labels_normalize_shapes(self):
+        self.assertEqual(badge_labels("degraded"), ["degraded"])
+        self.assertEqual(
+            badge_labels([{"code": "degraded", "label": "降级"}]),
+            ["degraded", "降级"],
+        )
+        self.assertEqual(badge_labels({"degraded": True}), ["degraded"])
+        self.assertEqual(badge_labels({"degraded": False}), [])
+        self.assertEqual(badge_labels(None), [])
+
+    def test_degraded_badge_excludes_group(self):
+        for badges in (["降级"], [{"code": "degraded", "label": "降级"}],
+                       [{"downgraded": True}], ["images/degraded.svg"]):
+            entry = hall_entry(hall_item(1, badges=badges))
+            with self.subTest(badges=badges):
+                self.assertIn("大厅标记降级", participation_reason(entry))
+
+    def test_degraded_reputation_also_excludes_group(self):
+        entry = hall_entry(hall_item(1, reputation={"level": "降级"}))
+        self.assertIn("大厅标记降级", participation_reason(entry))
+
+    def test_passed_or_unrelated_badges_keep_group(self):
+        for badges in (["通过"], [{"code": "passed", "label": "通过"}], ["new"],
+                       [{"type": "fast"}], []):
+            entry = hall_entry(hall_item(1, badges=badges))
+            with self.subTest(badges=badges):
+                self.assertEqual(participation_reason(entry), "")
+
+    async def test_media_badge_excludes_group_without_list_badge(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1), group(2)],
+            keys=[key(11, 1), key(21, 2)],
+            hall=[hall_item(1), hall_item(2)],
+            media={"1": [{"code": "passed", "label": "通过"}],
+                   "2": [{"code": "degraded", "label": "降级"}]},
+        )
+        src = source()
+
+        _, entries = await adapter.fetch(client, src, session())
+        self.assertEqual([entry["group_id"] for entry in entries], [1])
+        self.assertEqual(src["hall_degraded_count"], 1)
+        self.assertIn(
+            "大厅标记降级", src["hall_groups"]["2"]["blocked_reason"],
+        )
+        self.assertEqual(client.media_calls[0], ["1", "2"])
+
+    async def test_media_failure_keeps_previous_badges(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1)], keys=[key(11, 1)], hall=[hall_item(1)],
+            media={"1": [{"code": "degraded", "label": "降级"}]},
+        )
+        src = source()
+        await adapter.fetch(client, src, session())
+        self.assertEqual(src["hall_degraded_count"], 1)
+
+        client.media_status = 503
+        await adapter.fetch(client, src, session())
+        # 角标接口失败时沿用上次结果，不能让分组突然回到号池
+        self.assertEqual(src["hall_degraded_count"], 1)
+        self.assertIn("503", src["hall_media_error"])
+        self.assertIn(
+            "大厅标记降级", src["hall_groups"]["1"]["blocked_reason"],
+        )
+
+    async def test_media_labels_normalized_from_mapping_payload(self):
+        self.assertEqual(
+            media_labels_by_group({"1": {"tags": ["降级"]}, "2": "通过"}),
+            {"1": ["降级"], "2": ["通过"]},
+        )
+        self.assertEqual(
+            media_labels_by_group({"items": [{"group_id": 3, "label": "degraded"}]}),
+            {"3": ["degraded"]},
+        )
+
+    async def test_fetch_excludes_groups_with_degraded_badge(self):
+        adapter = AIHubAdapter()
+        client = FakeAIHubClient(
+            groups=[group(1), group(2)],
+            keys=[key(11, 1), key(21, 2)],
+            hall=[hall_item(1, badges=["通过"]),
+                  hall_item(2, badges=[{"code": "degraded", "label": "降级"}])],
+        )
+        src = source()
+
+        _, entries = await adapter.fetch(client, src, session())
+        self.assertEqual([entry["group_id"] for entry in entries], [1])
+        self.assertEqual(sorted(src["group_model_cache"]), ["1"])
+        # 第一轮只登记，第二轮连续判定后才删除 Key
+        _, entries = await adapter.fetch(client, src, session())
+        self.assertEqual(sorted(client.deleted), ["21"])
+        self.assertEqual(src["hall_degraded_count"], 1)
 
     def test_participation_ignores_detection_stage_details(self):
         # 即使基础探测阶段已完成，只要大厅判定不是 passed 就不参与
