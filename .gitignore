@@ -44,3 +44,9 @@ desktop.ini
 .playwright-mcp/
 .codegraph
 .zcode
+
+# Local backups & runtime archives
+backups/
+stats-archive/
+.netcatty-paste-images/
+*.bak.*
