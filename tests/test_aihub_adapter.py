@@ -1225,19 +1225,16 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
             ordered_image_ids, ["101", "102", "100", "103"],
         )  # 0.02 < 0.05 < 0.09 < 0.2
         image_quota = quotas[IMAGE_GROUP_PLATFORM]
-        self.assertGreaterEqual(image_quota, 1)
-        self.assertLess(image_quota, 4)
-        for expected_gid in ordered_image_ids[:image_quota]:
+        self.assertEqual(image_quota, 4)  # 可生图分组全部纳入，不受比例配额挤占
+        for expected_gid in ordered_image_ids:
             self.assertIn(expected_gid, target_ids)
-        for excluded_gid in ordered_image_ids[image_quota:]:
-            self.assertNotIn(excluded_gid, target_ids)
         image_ranks = [
             rank for rank, _gid, _group, plat in ordered
             if plat == IMAGE_GROUP_PLATFORM
         ]
         self.assertEqual(image_ranks, sorted(image_ranks))
-        # 文本 openai 配额不会被图片分组吞掉
-        self.assertGreater(quotas["openai"], quotas.get(IMAGE_GROUP_PLATFORM, 0))
+        # 剩余名额仍按平台分配给文本 openai 分组
+        self.assertEqual(quotas["openai"], 6)
 
     async def test_unhealthy_image_key_rebinds_to_image_group_not_text(self):
         adapter = AIHubAdapter()
@@ -1284,19 +1281,47 @@ class AIHubAdapterTests(unittest.IsolatedAsyncioTestCase):
                 gid, no_detection=True, supplier_image=True, image_price=price,
                 cards=[(m, "healthy") for m in models],
             ))
-        # 再加 10 个文本组让 max_keys 触发按平台配额（图片桶配额约 2）
+        # 再加 10 个文本组；图片组数量超过 max_keys 时才会被筛选
         for gid in range(10, 20):
             groups_by_id[str(gid)] = group(gid)
             hall[str(gid)] = hall_entry(hall_item(gid, rate=0.05))
 
         quotas, target_ids, _ordered, _by = AIHubAdapter._allocate_platform_targets(
-            groups_by_id, set(groups_by_id), hall, max_keys=10,
+            groups_by_id, set(groups_by_id), hall, max_keys=3,
         )
-        image_quota = quotas[IMAGE_GROUP_PLATFORM]
-        self.assertGreaterEqual(image_quota, 1)
+        self.assertEqual(quotas[IMAGE_GROUP_PLATFORM], 3)
+        self.assertEqual(quotas["openai"], 0)
         self.assertIn("4", target_ids)  # 贵但覆盖独有的 2.6-flare，不能被纯价格挤掉
         # 且其余名额仍保留最便宜的同质组
         self.assertIn("1", target_ids)
+        self.assertNotIn("3", target_ids)
+
+    def test_image_groups_are_included_before_other_platform_floor(self):
+        groups_by_id = {}
+        hall = {}
+        for idx, platform in enumerate(("openai", "anthropic", "deepseek")):
+            gid = idx + 1
+            g = group(gid)
+            g["platform"] = platform
+            groups_by_id[str(gid)] = g
+            h = hall_item(gid, rate=0.01 * (idx + 1))
+            h["platform"] = platform
+            hall[str(gid)] = hall_entry(h)
+        for gid, price in ((101, 0.02), (102, 0.03)):
+            groups_by_id[str(gid)] = group(gid)
+            hall[str(gid)] = hall_entry(hall_item(
+                gid, no_detection=True, supplier_image=True, image_price=price,
+                cards=[("gpt-image-2", "healthy")],
+            ))
+
+        quotas, target_ids, _ordered, _by = AIHubAdapter._allocate_platform_targets(
+            groups_by_id, set(groups_by_id), hall, max_keys=3,
+        )
+        self.assertEqual(quotas[IMAGE_GROUP_PLATFORM], 2)
+        self.assertEqual(quotas["openai"], 1)
+        self.assertEqual(quotas["anthropic"], 0)
+        self.assertEqual(quotas["deepseek"], 0)
+        self.assertEqual(target_ids, {"1", "101", "102"})
 
     async def test_image_group_model_patterns_use_full_model_cache(self):
         adapter = AIHubAdapter()

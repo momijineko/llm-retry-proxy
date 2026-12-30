@@ -20,8 +20,8 @@ access token 调用它，401 时刷新一次令牌后重试。本适配器在 Su
 4. **专用图片分组**：``supplier_image`` 或模型卡片全为图片模型的分组不参与
    ``passed``/``detection_failed`` 检测判定（图片分组按张计价、基本没有文本模型
    降智问题），只要求大厅可见且未标记降级。图片分组只开放 ``images`` 端点、
-   在配额分配中作为独立的 ``image`` 平台参与保底与改绑，运行时按图片单价
-   （``image_price_1k``，缺失时用倍率）最低优先选路。
+   在配额分配中作为独立的 ``image`` 平台优先全部纳入上限并参与改绑，运行时按
+   图片单价（``image_price_1k``，缺失时用倍率）最低优先选路。
 5. **有效成本**：``effective_multiplier`` 是把缓存命中折进后的真实倍率
    （实测公式 ``rate × (1-0.9·CH)/(1-0.9·参考CH)``），作为分组排序依据，
    使“最低成本优先”不再被名义倍率误导。
@@ -1041,7 +1041,11 @@ class AIHubAdapter(Sub2APIAdapter):
     @classmethod
     def _allocate_platform_targets(cls, groups_by_id, active_group_ids, hall,
                                    max_keys, excluded_ids=(), model_cache=None):
-        """按平台做保底 + 比例配额分配，返回 (quotas, target_ids, ordered_targets, by_platform)。"""
+        """按平台做保底 + 比例配额分配，返回 (quotas, target_ids, ordered_targets, by_platform)。
+
+        图片分组优先整体纳入上限内；只有图片分组本身超过上限时才按模型覆盖与
+        单价筛选。其余平台再在剩余名额内做保底 + 比例分配。
+        """
         by_platform = {}
         for group_id, group in groups_by_id.items():
             if group_id not in active_group_ids or group_id in excluded_ids:
@@ -1058,54 +1062,74 @@ class AIHubAdapter(Sub2APIAdapter):
         total = sum(len(items) for items in by_platform.values())
         if total <= max_keys:
             quotas = {platform: len(items) for platform, items in by_platform.items()}
-        elif max_keys <= len(by_platform):
-            ordered = sorted(
-                by_platform.items(),
-                key=lambda kv: (kv[1][0][0], kv[0]),
-            )
-            quotas = {
-                platform: (1 if idx < max_keys else 0)
-                for idx, (platform, _items) in enumerate(ordered)
-            }
         else:
-            floor_limit = min(
-                PLATFORM_QUOTA_FLOOR, max(1, max_keys // (len(by_platform) * 2)),
-            )
-            quotas = {
-                platform: min(len(items), floor_limit)
-                for platform, items in by_platform.items()
+            image_items = by_platform.get(IMAGE_GROUP_PLATFORM, [])
+            image_quota = min(len(image_items), max_keys)
+            quotas = {}
+            if image_items:
+                quotas[IMAGE_GROUP_PLATFORM] = image_quota
+            remaining_max = max_keys - image_quota
+            other_platforms = {
+                platform: items for platform, items in by_platform.items()
+                if platform != IMAGE_GROUP_PLATFORM
             }
-            remaining_budget = max_keys - sum(quotas.values())
-            rem_counts = {
-                platform: len(items) - quotas[platform]
-                for platform, items in by_platform.items()
-                if len(items) > quotas[platform]
-            }
-            total_rem = sum(rem_counts.values())
-            if remaining_budget > 0 and total_rem > 0:
-                exact = {
-                    platform: remaining_budget * count / total_rem
-                    for platform, count in rem_counts.items()
-                }
-                added = {
-                    platform: min(rem_counts[platform], int(val))
-                    for platform, val in exact.items()
-                }
-                for platform, inc in added.items():
-                    quotas[platform] += inc
-                leftover = remaining_budget - sum(added.values())
-                if leftover > 0:
-                    remainders = sorted(
-                        rem_counts.keys(),
-                        key=lambda p: (exact[p] - int(exact[p]), rem_counts[p], p),
-                        reverse=True,
+            if remaining_max > 0 and other_platforms:
+                if remaining_max <= len(other_platforms):
+                    ordered = sorted(
+                        other_platforms.items(),
+                        key=lambda kv: (kv[1][0][0], kv[0]),
                     )
-                    for platform in remainders:
-                        if leftover <= 0:
-                            break
-                        if quotas[platform] < len(by_platform[platform]):
-                            quotas[platform] += 1
-                            leftover -= 1
+                    quotas.update({
+                        platform: (1 if idx < remaining_max else 0)
+                        for idx, (platform, _items) in enumerate(ordered)
+                    })
+                else:
+                    floor_limit = min(
+                        PLATFORM_QUOTA_FLOOR,
+                        max(1, remaining_max // (len(other_platforms) * 2)),
+                    )
+                    quotas.update({
+                        platform: min(len(items), floor_limit)
+                        for platform, items in other_platforms.items()
+                    })
+                    remaining_budget = remaining_max - sum(
+                        quotas[platform] for platform in other_platforms
+                    )
+                    rem_counts = {
+                        platform: len(items) - quotas[platform]
+                        for platform, items in other_platforms.items()
+                        if len(items) > quotas[platform]
+                    }
+                    total_rem = sum(rem_counts.values())
+                    if remaining_budget > 0 and total_rem > 0:
+                        exact = {
+                            platform: remaining_budget * count / total_rem
+                            for platform, count in rem_counts.items()
+                        }
+                        added = {
+                            platform: min(rem_counts[platform], int(val))
+                            for platform, val in exact.items()
+                        }
+                        for platform, inc in added.items():
+                            quotas[platform] += inc
+                        leftover = remaining_budget - sum(added.values())
+                        if leftover > 0:
+                            remainders = sorted(
+                                rem_counts.keys(),
+                                key=lambda p: (
+                                    exact[p] - int(exact[p]),
+                                    rem_counts[p], p,
+                                ),
+                                reverse=True,
+                            )
+                            for platform in remainders:
+                                if leftover <= 0:
+                                    break
+                                if quotas[platform] < len(other_platforms[platform]):
+                                    quotas[platform] += 1
+                                    leftover -= 1
+            elif other_platforms:
+                quotas.update({platform: 0 for platform in other_platforms})
         target_ids = set()
         ordered_targets = []
         for platform, items in by_platform.items():
@@ -1127,8 +1151,8 @@ class AIHubAdapter(Sub2APIAdapter):
                                                 keys, stale_keys, hall):
         """在启用自动补齐时协调号池 Key：优先改绑复用，未满上限时再新建。
 
-        1. 按平台做保底 + 比例分配，在 ``max_keys``（默认 200）内为每个有
-           ``passed`` 分组的平台保留头部名额，避免单一低价平台挤占全部槽位。
+        1. 图片分组优先全部纳入，其余平台按保底 + 比例分配 ``max_keys``
+           （默认 200）内的剩余名额，避免单一低价平台挤占全部槽位。
         2. 大厅连续两轮不通过/已下线的 active Key 优先改绑给未覆盖的目标分组；
            同组重复 Key、本地连续失败熔断 Key（优先同平台替补）以及超出平台
            配额或排名靠后的尾部 Key，均通过 ``PUT /api/v1/keys/{id}/group``
